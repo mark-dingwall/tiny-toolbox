@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""prex: a local index of your Proschi diagrams.
+
+  prex [DIR...]        open the index (starts the server if needed); DIRs are added for this view
+  prex --all [DIR...]  the same, without [exclude] or git-ignore filtering
+  prex --status        is the server running, and what does it scan
+  prex --stop          stop the server
+  prex --serve         run the server in the foreground
+
+The server listens on 127.0.0.1:8766 only. It serves the Proschi web viewer from
+your disk and builds viewer links itself, so diagrams never leave your machine.
+Config: ~/.config/prex/config (created from config.example on first run).
+"""
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1"
+HOST, PORT = "127.0.0.1", 8766
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config", "prex", "config")
+CACHE = os.path.join(HOME, ".cache", "prex")
+PIDFILE = os.path.join(CACHE, "pid")
+LOGFILE = os.path.join(CACHE, "log")
+EXAMPLE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "config.example")
+SECTIONS = ("dirs", "exclude", "options")
+
+
+# ---------------------------------------------------------------- config
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def expand(p):
+    return os.path.realpath(os.path.expanduser(p.strip()))
+
+
+def parse_config(text):
+    """Parse the sectioned config. Returns (sections dict, list of problems)."""
+    out = {"dirs": [], "exclude": [], "options": {}}
+    seen, problems, section = set(), [], None
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"\[(\w+)\]", line)
+        if m:
+            section = m.group(1)
+            if section not in SECTIONS:
+                problems.append(f"unknown section [{section}] on line {n}")
+            seen.add(section)
+            continue
+        if section in ("dirs", "exclude"):
+            out[section].append(line)
+        elif section == "options":
+            if "=" not in line:
+                problems.append(f"line {n} in [options] needs `name = value`")
+                continue
+            k, v = (s.strip() for s in line.split("=", 1))
+            out["options"][k] = v
+        else:
+            problems.append(f"line {n} is outside a known section")
+    return out, problems, seen
+
+
+def load_config():
+    """The user's config, with any missing or unreadable section taken from config.example."""
+    try:
+        default_text = read_text(EXAMPLE)
+    except OSError:
+        sys.exit(f"prex: can't read {EXAMPLE}; reinstall prex")
+    default, _, _ = parse_config(default_text)
+    if not os.path.exists(CONFIG):
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        shutil.copyfile(EXAMPLE, CONFIG)
+    try:
+        cfg, problems, seen = parse_config(read_text(CONFIG))
+    except OSError as e:
+        cfg, problems, seen = {}, [f"can't read it ({e.strerror})"], set()
+    warnings = [f"{p} in {short(CONFIG)}" for p in problems]
+    for sec in SECTIONS:
+        if sec not in seen:
+            warnings.append(f"Couldn't find [{sec}] in {short(CONFIG)}, so the defaults are in use.")
+            cfg[sec] = default[sec]
+    opts = dict(default["options"], **cfg["options"])
+
+    def absolute(entries, section):
+        """Paths must start with / or ~; anything else would depend on the server's working folder."""
+        good = [x for x in entries if x.startswith(("/", "~"))]
+        for x in entries:
+            if x not in good:
+                warnings.append(f"Ignored `{x}` in [{section}]: paths must start with / or ~.")
+        return [expand(x) for x in good]
+
+    viewer = opts.get("viewer", "").strip()
+    if not viewer.startswith(("/", "~")):
+        warnings.append(f"`viewer` in {short(CONFIG)} must start with / or ~, so the default is in use.")
+        viewer = default["options"]["viewer"]
+    names = [x for x in cfg["exclude"] if "/" not in x and not x.startswith("~")]
+    return {
+        "dirs": absolute(cfg["dirs"], "dirs"),
+        "exclude_names": set(names),
+        "exclude_paths": absolute([x for x in cfg["exclude"] if x not in names], "exclude"),
+        "gitignore": opts.get("gitignore", "true").lower() == "true",
+        "thumbnails": opts.get("thumbnails", "true").lower() == "true",
+        "viewer": expand(viewer),
+        "warnings": warnings,
+    }
+
+
+def short(p):
+    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+# ---------------------------------------------------------------- scanning
+
+def find_proschi(root, names, paths):
+    """All .proschi files under root, skipping excluded names and paths."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in names
+                             and not any(under(os.path.join(dirpath, d), p) for p in paths))
+        for f in filenames:
+            full = os.path.join(dirpath, f)
+            if f.endswith(".proschi") and f not in names and not any(under(full, p) for p in paths):
+                found.append(os.path.realpath(full))
+    return found
+
+
+def git_root(path):
+    d = os.path.dirname(path)
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def git_ignored(files):
+    """The subset of files that git ignores, one batched check-ignore per repo."""
+    by_repo = {}
+    for f in files:
+        r = git_root(f)
+        if r:
+            by_repo.setdefault(r, []).append(f)
+    ignored = set()
+    for repo, fs in by_repo.items():
+        try:
+            res = subprocess.run(["git", "-C", repo, "check-ignore", "--stdin"], input="\n".join(fs),
+                                 capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if res.returncode in (0, 1):  # 1 = nothing ignored
+            ignored.update(os.path.realpath(l) for l in res.stdout.splitlines() if l)
+    return ignored
+
+
+def scan(cfg, added=(), show_all=False):
+    """Returns (files, skipped_count, roots).
+
+    An added folder is scanned even if it sits under an excluded path; exclusions
+    inside it still apply."""
+    roots = list(dict.fromkeys(cfg["dirs"] + list(added)))
+    names = set() if show_all else cfg["exclude_names"]
+    files, every = [], set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        if show_all:
+            paths = []
+        elif root in added:
+            paths = [p for p in cfg["exclude_paths"] if not under(root, p)]
+        else:
+            paths = cfg["exclude_paths"]
+        files += find_proschi(root, names, paths)
+        if not show_all:
+            every.update(find_proschi(root, names, []))
+    files = list(dict.fromkeys(files))
+    if cfg["gitignore"] and not show_all:
+        ign = git_ignored(files)
+        files = [f for f in files if f not in ign]
+    skipped = len(every - set(files)) if not show_all else 0
+    return files, skipped, roots
+
+
+# ---------------------------------------------------------------- details
+
+STR = r'"((?:[^"\\]|\\.)*)"'
+
+
+def details(path):
+    try:
+        src = read_text(path)
+    except OSError:
+        src = ""
+    t = re.search(r"^\s*title\s+" + STR + r"(?:\s+" + STR + ")?", src, re.M)
+    return {
+        "title": t.group(1) if t else "",
+        "summary": (t.group(2) or "") if t else "",
+        "usecases": re.findall(r"^\s*usecase\s+" + STR, src, re.M),
+        "systems": len(re.findall(r"^\s*system\s+\w+", src, re.M)),
+        "nodes": len(re.findall(r"^\s*\w+\s+" + STR + r"\s*\[[^\]]+\]", src, re.M)),
+        "mtime": mtime(path),
+    }
+
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
+
+
+def proschi_bin():
+    p = shutil.which("proschi")
+    if p:
+        return p
+    shim = os.path.join(HOME, ".local", "share", "mise", "shims", "proschi")
+    return shim if os.path.exists(shim) else None
+
+
+def run_proschi(args, cwd="/", timeout=60):
+    exe = proschi_bin()
+    if not exe:
+        return None
+    env = dict(os.environ)
+    env["PATH"] = os.path.join(HOME, ".local", "share", "mise", "shims") + os.pathsep + env.get("PATH", "/usr/bin:/bin")
+    try:
+        return subprocess.run([exe] + args, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def check_all(files):
+    """{path: (errors, warnings, first message)}; None if proschi isn't available,
+    "failed" if it ran but gave no usable result."""
+    files = [f for f in files if os.path.exists(f)]  # one vanished file makes check fail for all
+    if not files:
+        return {}
+    res = run_proschi(["check", "--format", "json"] + files, cwd="/")
+    if res is None:
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return "failed"
+    if not isinstance(data, list):
+        return "failed"
+    out = {}
+    for entry in data:
+        f = entry.get("file", "")
+        p = os.path.realpath(f if f.startswith("/") else "/" + f)  # check drops the leading /
+        diags = entry.get("diagnostics", [])
+        errs = [d for d in diags if d.get("severity") == "error"]
+        warns = [d for d in diags if d.get("severity") != "error"]
+        first = (errs or warns or [{}])[0]
+        msg = first.get("message", "")
+        if msg and first.get("line"):
+            msg = f"line {first['line']}: {msg}"
+        out[p] = (len(errs), len(warns), msg)
+    return out
+
+
+# ---------------------------------------------------------------- viewer links
+
+def lz_uri(s):
+    """lz-string compressToEncodedURIComponent (MIT, pieroxy), as Proschi links use."""
+    key = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
+    d_dict, d_create, w = {}, {}, ""
+    st = {"enlarge": 2, "size": 3, "bits": 2, "val": 0, "pos": 0}
+    out = []
+
+    def emit(value, n):
+        for _ in range(n):
+            st["val"] = (st["val"] << 1) | (value & 1)
+            if st["pos"] == 5:
+                st["pos"] = 0
+                out.append(key[st["val"]])
+                st["val"] = 0
+            else:
+                st["pos"] += 1
+            value >>= 1
+
+    def tick():
+        st["enlarge"] -= 1
+        if st["enlarge"] == 0:
+            st["enlarge"] = 2 ** st["bits"]
+            st["bits"] += 1
+
+    def emit_w():
+        if w in d_create:
+            code = ord(w[0])
+            emit(0 if code < 256 else 1, st["bits"])
+            emit(code, 8 if code < 256 else 16)
+            tick()
+            del d_create[w]
+        else:
+            emit(d_dict[w], st["bits"])
+        tick()
+
+    for c in s:
+        if c not in d_dict:
+            d_dict[c] = st["size"]
+            st["size"] += 1
+            d_create[c] = True
+        if w + c in d_dict:
+            w = w + c
+        else:
+            emit_w()
+            d_dict[w + c] = st["size"]
+            st["size"] += 1
+            w = c
+    if w:
+        emit_w()
+    emit(2, st["bits"])
+    while True:
+        st["val"] <<= 1
+        if st["pos"] == 5:
+            out.append(key[st["val"]])
+            break
+        st["pos"] += 1
+    return "".join(out)
+
+
+def needed_files(path):
+    """Files a diagram pulls in: system `from` targets (recursively) and `import`s."""
+    base = os.path.dirname(path)
+    found = {}
+
+    def add(p):
+        p = os.path.realpath(p)
+        if p != path and p not in found and os.path.isfile(p):
+            found[p] = True
+            for imp in re.findall(r'^\s*import\s+"([^"]+)"', read_text(p), re.M):
+                add(os.path.join(os.path.dirname(p), imp))
+
+    def walk(systems, declared_in):
+        # `resolved` is relative to the root diagram's folder, at every depth;
+        # a bare `from` is relative to the file that declares it.
+        for s in systems or []:
+            if s.get("resolved"):
+                target = os.path.join(base, s["resolved"])
+            elif s.get("from") and "://" not in s["from"] and not s["from"].startswith(("git:", "cloud:")):
+                target = os.path.join(os.path.dirname(declared_in), s["from"])
+            else:
+                continue
+            add(target)
+            walk((s.get("diagram") or {}).get("systems"), target)
+
+    res = run_proschi(["parse", path], cwd=base)
+    if res is not None and res.stdout.strip():
+        try:
+            walk(json.loads(res.stdout).get("diagram", {}).get("systems"), path)
+        except ValueError:
+            pass
+    for imp in re.findall(r'^\s*import\s+"([^"]+)"', read_text(path), re.M):
+        add(os.path.join(base, imp))
+    return {os.path.relpath(p, base): read_text(p) for p in found}
+
+
+def viewer_link(path):
+    link = "/app/#code=" + lz_uri(read_text(path))
+    imports = needed_files(path)
+    if imports:
+        link += "&imports=" + lz_uri(json.dumps(imports, separators=(",", ":")))
+    return link
+
+
+# ---------------------------------------------------------------- page
+
+def ago(ts):
+    s = time.time() - ts
+    for unit, n in (("d", 86400), ("h", 3600), ("min", 60)):
+        if s >= n:
+            return f"{int(s // n)} {unit} ago"
+    return "just now"
+
+
+def page(cfg, added, show_all):
+    files, skipped, roots = scan(cfg, added, show_all)
+    checks = check_all(files)
+    e = html.escape
+    q = "".join("&add=" + urllib.parse.quote(a) for a in added)
+    groups = {}
+    for f in files:
+        d = details(f)
+        repo = git_root(f) or next((r for r in roots if under(f, r)), os.path.dirname(f))
+        groups.setdefault(repo, []).append((f, d))
+    order = sorted(groups, key=lambda r: -max(d["mtime"] for _, d in groups[r]))
+
+    rows_html = []
+    for repo in order:
+        items = sorted(groups[repo], key=lambda x: -x[1]["mtime"])
+        rows = []
+        for f, d in items:
+            rel = os.path.relpath(f, repo)
+            title = d["title"] or os.path.basename(f)[:-8]
+            ucs = d["usecases"]
+            uc_text = ", ".join(ucs[:2]) + (f" +{len(ucs) - 2}" if len(ucs) > 2 else "")
+            facts = []
+            if d["systems"]:
+                facts.append(f"{d['systems']} system{'s' * (d['systems'] != 1)}")
+            facts.append(f"≈ {d['nodes']} nodes")
+            if isinstance(checks, dict):
+                result, why = checks.get(f), "proschi check didn't report this file"
+            else:
+                result, why = None, "proschi wasn't found" if checks is None else "proschi check gave no result"
+            if result is None:
+                status, cls, msg = "Not checked", "na", why
+            else:
+                errs, warns, msg = result
+                if errs:
+                    status, cls = f"{errs} error{'s' * (errs != 1)}", "bad"
+                elif warns:
+                    status, cls = f"{warns} warning{'s' * (warns != 1)}", "warn"
+                else:
+                    status, cls = "Checks OK", "ok"
+            fq = "file=" + urllib.parse.quote(f) + q
+            thumb = (f'<img src="/thumb?{e(fq)}" alt="" loading="lazy" onload="this.parentNode.classList.add(&quot;loaded&quot;)" onerror="this.remove()">'
+                     if cfg["thumbnails"] else "")
+            search = " ".join([title, d["summary"], rel, short(repo)] + ucs).lower()
+            rows.append(f"""
+<li class="row" data-s="{e(search)}">
+ <a class="main" href="/open?{e(fq)}" target="_blank" rel="noopener">
+  <span class="thumb">{thumb}<span class="ph">≈ {d['nodes']} nodes</span></span>
+  <span class="text">
+   <span class="t">{e(title)}</span>
+   {f'<span class="sum">{e(d["summary"])}</span>' if d["summary"] else ''}
+   {f'<span class="problem">{e(msg)}</span>' if cls in ("bad", "warn") and msg else ''}
+   <span class="meta"><code>{e(rel)}</code><span title="{e(time.strftime('%d %b %Y, %H:%M', time.localtime(d['mtime'])))}">{ago(d['mtime'])}</span></span>
+   {f'<span class="ucs">{e(uc_text)}</span>' if ucs else ''}
+   <span class="facts">{e(', '.join(facts))}</span>
+  </span>
+  <span class="st {cls}" title="{e(msg or status)}">{status}</span>
+ </a>
+ <button class="copy" type="button" data-path="{e(f)}" aria-label="Copy path of {e(title)}">Copy path</button>
+</li>""")
+        rows_html.append(f"""
+<section class="grp"><h2>{e(os.path.basename(repo))} <span>{e(short(repo))}</span></h2>
+<ul>{''.join(rows)}</ul></section>""")
+
+    where = ", ".join(short(r) for r in roots) or "no folders"
+    n = len(files)
+    count = f"{n} diagram{'s' * (n != 1)} in {e(where)}"
+    if skipped:
+        excl = ", ".join(short(p) for p in cfg["exclude_paths"]) + (", git-ignored files" if cfg["gitignore"] else "")
+        count += f' <span class="sep">and</span> <a href="/?all=1{e(q)}" title="Skipped: {e(excl)}">{skipped} skipped (show all)</a>'
+    if show_all:
+        count += f' <span class="sep">with nothing skipped.</span> <a href="/?{e(q.lstrip("&"))}">Skip excluded files</a>'
+    notes = list(cfg["warnings"])
+    if not os.path.isdir(os.path.join(cfg["viewer"], "app")):
+        notes.append(f"The Proschi viewer isn't at {short(cfg['viewer'])}. Set `viewer` in {short(CONFIG)}.")
+    banner = "".join(f'<p class="warn-banner">{e(w)}</p>' for w in notes)
+    body = "".join(rows_html) or (
+        f'<p class="empty">No diagrams found in {e(where)}. Add a folder under [dirs] in {e(short(CONFIG))}, '
+        f'or run <code>prex &lt;folder&gt;</code>.</p>')
+    return PAGE.replace("{{COUNT}}", count).replace("{{BANNER}}", banner).replace("{{BODY}}", body)
+
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prex</title>
+<link href="https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400;600&family=Nunito+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--page:light-dark(#FFFFFF,#1F1F1F);--band:light-dark(#F6F6F6,#262626);--ink:light-dark(#292929,#EEEEEE);
+--soft:light-dark(#5C5C5C,#B9B9B9);--rule:light-dark(#E4E3E3,#3A3A3A);--okt:light-dark(#137A4D,#32D68F);
+--fresh:#32D68F;--badt:light-dark(#B3215F,#F06AA3);--pink:#D63279;--thumb:light-dark(#FBFAF7,#2B2B2B)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:400 15px/1.5 'Nunito Sans',-apple-system,BlinkMacSystemFont,sans-serif}
+header{padding:28px max(16px,5vw) 18px;border-bottom:1px solid var(--rule)}
+.top{display:flex;align-items:center;gap:18px;flex-wrap:wrap;max-width:1080px;margin:0 auto}
+h1{font:600 28px 'Roboto Slab',serif;margin:0;letter-spacing:-.01em}
+#q{flex:1;min-width:240px;font:inherit;font-size:17px;padding:11px 14px;border:1.5px solid var(--rule);border-radius:8px;background:var(--page);color:var(--ink)}
+#q:focus{outline:none;border-color:var(--fresh);box-shadow:0 0 0 3px color-mix(in srgb,var(--fresh) 30%,transparent)}
+.count{max-width:1080px;margin:10px auto 0;color:var(--soft);font-size:14px}
+.count a{color:var(--okt)}
+.warn-banner{max-width:1080px;margin:12px auto 0;padding:8px 12px;border-left:3px solid var(--pink);color:var(--badt);background:color-mix(in srgb,var(--pink) 8%,transparent)}
+main{padding:0 max(16px,5vw) 48px}
+.grp{max-width:1080px;margin:0 auto}
+.grp h2{font:600 15px 'Roboto Slab',serif;margin:0;padding:22px 12px 8px;background:var(--band);border-bottom:1px solid var(--rule)}
+.grp h2 span{font:400 13px 'Nunito Sans',sans-serif;color:var(--soft);margin-left:8px}
+ul{list-style:none;margin:0;padding:0}
+.row{display:flex;align-items:stretch;border-bottom:1px solid var(--rule)}
+.main{flex:1;display:grid;grid-template-columns:168px minmax(0,1fr) auto;gap:18px;padding:14px 12px;color:inherit;text-decoration:none;min-width:0}
+.main:hover .t{text-decoration:underline;text-underline-offset:3px}
+.main:focus-visible,.copy:focus-visible{outline:3px solid var(--fresh);outline-offset:-3px}
+.thumb{position:relative;width:168px;height:104px;border:1px solid var(--rule);border-radius:6px;background:var(--thumb);overflow:hidden;display:block}
+.thumb img{position:absolute;inset:4px;width:calc(100% - 8px);height:calc(100% - 8px);object-fit:contain;background:var(--thumb)}
+.thumb .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--soft);font-size:13px}
+.thumb.loaded .ph{display:none}
+.text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.t{font:400 19px/1.3 'Roboto Slab',serif}
+.sum{max-width:70ch;color:var(--soft)}
+.problem{color:var(--badt);font-size:14px}
+.meta{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--soft)}
+code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);overflow-wrap:anywhere}
+.ucs,.facts{font-size:13px;color:var(--soft)}
+.st{align-self:start;font-size:13px;font-weight:600;white-space:nowrap;padding-left:14px;position:relative}
+.st::before{content:"";position:absolute;left:0;top:.45em;width:8px;height:8px;border-radius:50%;background:var(--soft)}
+.st.ok{color:var(--okt)}.st.ok::before{background:var(--fresh)}
+.st.bad,.st.warn{color:var(--badt)}.st.bad::before{background:var(--pink)}
+.st.warn::before{background:transparent;border:2px solid var(--pink);width:6px;height:6px}
+.copy{align-self:center;margin-right:10px;font:600 13px 'Nunito Sans',sans-serif;color:var(--soft);background:none;border:1px solid var(--rule);border-radius:6px;padding:6px 10px;cursor:pointer}
+.copy:hover{color:var(--ink);border-color:var(--soft)}
+.copy.done{color:var(--okt);border-color:var(--fresh);transition:none}
+.row.hidden,.grp.hidden{display:none}
+.empty{max-width:1080px;margin:32px auto;color:var(--soft)}
+@media (max-width:640px){.main{grid-template-columns:1fr}.thumb{width:100%;height:150px}.st{justify-self:start}.row{flex-direction:column}.copy{align-self:flex-start;margin:0 12px 12px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head>
+<body>
+<header>
+ <div class="top"><h1>prex</h1>
+  <input id="q" type="search" placeholder="Search diagrams, paths or use cases" aria-label="Search diagrams" autocomplete="off"></div>
+ <p class="count" id="count">{{COUNT}}</p>
+ <p class="count" id="match" aria-live="polite"></p>
+ {{BANNER}}
+</header>
+<main>{{BODY}}</main>
+<script>
+const q=document.getElementById('q'),rows=[...document.querySelectorAll('.row')];
+const match=document.getElementById('match');
+function filter(){const t=q.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);
+ rows.forEach(r=>r.classList.toggle('hidden',!t.every(w=>r.dataset.s.includes(w))));
+ document.querySelectorAll('.grp').forEach(g=>g.classList.toggle('hidden',!g.querySelector('.row:not(.hidden)')));
+ const n=rows.filter(r=>!r.classList.contains('hidden')).length;
+ match.textContent=!t.length?'':n?`${n} of ${rows.length} match`:`No diagrams match “${q.value.trim()}”.`;}
+q.addEventListener('input',filter);
+const vis=()=>rows.filter(r=>!r.classList.contains('hidden')).map(r=>r.querySelector('.main'));
+document.addEventListener('keydown',e=>{
+ if(e.key==='/'&&document.activeElement!==q){e.preventDefault();q.focus();q.select();return}
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){const v=vis();if(!v.length)return;e.preventDefault();
+  const row=document.activeElement.closest&&document.activeElement.closest('.row');
+  const i=row?v.indexOf(row.querySelector('.main')):-1;v[Math.max(0,Math.min(v.length-1,i<0?0:i+(e.key==='ArrowDown'?1:-1)))].focus()}
+ if(e.key==='Enter'&&document.activeElement===q){const v=vis();if(v.length)v[0].click()}
+});
+document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',async()=>{
+ try{await navigator.clipboard.writeText(b.dataset.path);b.textContent='Copied';b.classList.add('done');
+ setTimeout(()=>{b.textContent='Copy path';b.classList.remove('done')},1400)}catch(e){b.textContent='Copy failed'}}));
+</script>
+</body></html>"""
+
+
+# ---------------------------------------------------------------- server
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "prex/" + VERSION
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+            return self.send(403, "prex only answers on 127.0.0.1:%d\n" % PORT, "text/plain")
+        url = urllib.parse.urlsplit(self.path)
+        qs = urllib.parse.parse_qs(url.query)
+        cross_site = self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin")
+        if cross_site and ("add" in qs or "all" in qs):
+            # Another site is making the browser call us: use the config only.
+            qs.pop("add", None)
+            qs.pop("all", None)
+        else:
+            cross_site = False
+        added = [expand(a) for a in qs.get("add", []) if a.strip().startswith(("/", "~"))]
+        cfg = load_config()
+        try:
+            if url.path == "/health":
+                return self.send(200, "prex " + VERSION, "text/plain")
+            if url.path == "/":
+                if cross_site:
+                    cfg["warnings"].append("This link came from another site, so its extra folders were ignored. "
+                                           "Run prex <folder> to add them.")
+                return self.send(200, page(cfg, added, qs.get("all") == ["1"]))
+            if url.path in ("/open", "/thumb"):
+                f = self.allowed_file(cfg, added, qs.get("file", [""])[0])
+                if f == "missing":
+                    return self.send(404, "That diagram isn't there any more. It may have been moved or "
+                                          "deleted; reload the index.\n", "text/plain")
+                if not f:
+                    return self.send(403, "That file isn't a .proschi file in a folder prex scans.\n", "text/plain")
+                if url.path == "/open":
+                    return self.send(302, "", headers=[("Location", viewer_link(f))])
+                return self.thumb(cfg, f)
+            return self.static(cfg, url.path)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as err:
+            name = os.path.basename(getattr(err, "filename", None) or "") or "a file"
+            return self.send(404, f"prex couldn't read {name}: {err.strerror or err}. "
+                                  "It may have been moved or deleted; reload the index.\n", "text/plain")
+
+    def allowed_file(self, cfg, added, f):
+        if not f:
+            return None
+        p = os.path.realpath(f)
+        if not p.endswith(".proschi") or not any(under(p, r) for r in cfg["dirs"] + added):
+            return None
+        return p if os.path.isfile(p) else "missing"
+
+    def thumb(self, cfg, f):
+        if not cfg["thumbnails"]:
+            return self.send(404, "", "text/plain")
+        st = os.stat(f)
+        out = os.path.join(CACHE, "thumbs", hashlib.sha1(f"{f}|{st.st_mtime}|{st.st_size}".encode()).hexdigest())
+        svg = os.path.join(out, "architecture.svg")
+        if not os.path.exists(svg):
+            res = run_proschi(["render", "--out", out, f], cwd=os.path.dirname(f), timeout=60)
+            if res is None or not os.path.exists(svg):
+                return self.send(404, "", "text/plain")
+        with open(svg, "rb") as fh:
+            data = fh.read()
+        return self.send(200, data, "image/svg+xml", [("Cache-Control", "max-age=3600")])
+
+    def static(self, cfg, path):
+        root = cfg["viewer"]
+        if not os.path.isdir(root):
+            return self.send(404, f"The Proschi viewer isn't at {html.escape(short(root))}. "
+                                  f"Set <code>viewer</code> in {html.escape(short(CONFIG))}.")
+        p = os.path.realpath(os.path.join(root, urllib.parse.unquote(path).lstrip("/")))
+        if not under(p, os.path.realpath(root)):
+            return self.send(403, "", "text/plain")
+        if os.path.isdir(p):
+            p = os.path.join(p, "index.html")
+        if not os.path.isfile(p):
+            return self.send(404, "Not found", "text/plain")
+        ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+        with open(p, "rb") as fh:
+            return self.send(200, fh.read(), ctype)
+
+
+def serve():
+    os.makedirs(CACHE, exist_ok=True)
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    with open(PIDFILE, "w") as fh:
+        fh.write(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    try:
+        httpd.serve_forever()
+    finally:
+        try:
+            if read_text(PIDFILE).strip() == str(os.getpid()):
+                os.remove(PIDFILE)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- command line
+
+def health():
+    """'prex' if our server is up, 'other' if something else holds the port, None if free."""
+    req = urllib.request.Request(f"http://{HOST}:{PORT}/health", headers={"Host": f"{HOST}:{PORT}"})
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return "prex" if r.read().decode(errors="replace").startswith("prex") else "other"
+    except urllib.error.HTTPError:
+        return "other"
+    except (urllib.error.URLError, OSError):
+        return None
+
+
+def read_pid():
+    try:
+        pid = int(read_text(PIDFILE).strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        try:
+            os.remove(PIDFILE)  # stale
+        except OSError:
+            pass
+        return None
+
+
+def start():
+    state = health()
+    if state == "prex":
+        return True
+    if state == "other":
+        print(f"prex: port {PORT} is in use by another program. Stop it, then run prex again.", file=sys.stderr)
+        return False
+    os.makedirs(CACHE, exist_ok=True)
+    log = open(LOGFILE, "a")
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "--serve"], stdout=log, stderr=log,
+                     stdin=subprocess.DEVNULL, start_new_session=True, cwd=HOME)
+    for _ in range(40):
+        time.sleep(0.1)
+        if health() == "prex":
+            return True
+    print(f"prex: the server didn't start; see {short(LOGFILE)}", file=sys.stderr)
+    return False
+
+
+def main(argv):
+    flags = [a for a in argv if a.startswith("--")]
+    dirs = [a for a in argv if not a.startswith("--")]
+    if "--help" in flags or "-h" in argv:
+        print(__doc__.strip())
+        return 0
+    if "--serve" in flags:
+        serve()
+        return 0
+    if "--stop" in flags:
+        state, pid = health(), read_pid()
+        if state is None:
+            print("prex isn't running.")
+            return 0
+        if state == "other":
+            print(f"Port {PORT} is held by another program, not prex.")
+            return 1
+        if not pid:
+            print(f"prex is running but {short(PIDFILE)} is missing. Stop it with: pkill -f 'prex --serve'")
+            return 1
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(30):
+            time.sleep(0.1)
+            if health() is None:
+                print("Stopped prex.")
+                return 0
+        print(f"prex didn't stop within 3 seconds; see {short(LOGFILE)}")
+        return 1
+    if "--status" in flags:
+        cfg = load_config()
+        state = health()
+        print({"prex": f"prex is running at http://{HOST}:{PORT}/",
+               "other": f"Port {PORT} is held by another program.",
+               None: "prex isn't running."}[state])
+        print("Scans: " + ", ".join(short(d) for d in cfg["dirs"]))
+        for w in cfg["warnings"]:
+            print("Note: " + w)
+        return 0
+    unknown = [f for f in flags if f != "--all"]
+    if unknown:
+        print(f"prex: unknown option {unknown[0]}. Try prex --help.", file=sys.stderr)
+        return 2
+    missing = [d for d in dirs if not os.path.isdir(os.path.expanduser(d))]
+    if missing:
+        print(f"prex: {missing[0]} isn't a folder.", file=sys.stderr)
+        return 2
+    load_config()  # creates the config on first run
+    if not start():
+        return 1
+    query = [("add", os.path.realpath(os.path.expanduser(d))) for d in dirs]
+    if "--all" in flags:
+        query.append(("all", "1"))
+    url = f"http://{HOST}:{PORT}/" + ("?" + urllib.parse.urlencode(query) if query else "")
+    webbrowser.open(url)
+    print(url)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
