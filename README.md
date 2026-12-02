@@ -35,8 +35,8 @@ To use it with Claude desktop, give the app access to `~/Documents/claude-transc
 ├── Documents-recipe-vault/          one folder per project, named by its path under ~ ("home" for ~ itself)
 │   ├── CLAUDE.md                    the repo's own CLAUDE.md, if it has one
 │   ├── memory/*.md                  Claude Code's saved memories for the project
-│   ├── 2026-12-02 UV-405 investigation (1a2b3c4d).md
-│   └── 2026-12-02 UV-405 investigation (1a2b3c4d)/
+│   ├── 2026-12-02 1a2b3c4d.md       a session: start date + id (stable across builds); title on line 1
+│   └── 2026-12-02 1a2b3c4d/
 │       ├── agents/<label> (<id>).md       each subagent's own transcript
 │       └── workflows/<name> (<id>).md     each workflow: phases, agents, result
 ├── .built-at
@@ -49,7 +49,7 @@ The focus is the conversation:
 
 - **`## Me (HH:MM)`**: what you typed. This includes messages typed while Claude was busy, `/slash` commands, `!shell` commands with their output, and your reasons for rejecting a plan.
 - **`## Claude`**: Claude's replies.
-- **`> Tool: what`**: one terse line per tool call, such as `> Bash: Search git history` or `> Read: src/cart.ts`. When the same tool runs more than 3 times in a row, the run becomes one line (`> Bash ×7: …`).
+- **`> Tool: what`**: one terse line per tool call, such as ``> Bash: Search history: `git log -S cart` `` or `> Read: src/cart.ts`. Shell commands show both the description and the command itself. When more than 3 calls in a row have the same tool and description, they become one line (`> Bash ×7: …`).
 - **Kept in full**:
   - plans Claude proposed, and whether they were approved or rejected
   - questions Claude asked and your answers

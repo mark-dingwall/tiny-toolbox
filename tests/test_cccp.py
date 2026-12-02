@@ -190,12 +190,15 @@ class TestMessages(unittest.TestCase):
 
     def test_tool_lines_and_collapse(self):
         recs = [call("Read", "r1", file_path=CWD + "/src/a.ts")]
-        recs += [call("Bash", "b%d" % i, command="x", description="Step %d" % i) for i in range(5)]
+        recs += [call("Bash", "b%d" % i, command="git log -S cart%d" % i, description="Search history") for i in range(5)]
+        recs += [call("Bash", "c%d" % i, command="rg foo%d" % i, description="Find foo %d" % i) for i in range(4)]
         recs += [call("Grep", "g%d" % i, pattern="foo%d" % i) for i in range(2)]
+        recs += [call("Bash", "d1", command="echo `date`")]
         out = md(recs)
         self.assertIn("> Read: src/a.ts", out)
-        self.assertIn("> Bash ×5: Step 0", out)
-        self.assertIn("> Grep: foo0\n> Grep: foo1", out)
+        self.assertIn("> Bash ×5: Search history: `git log -S cart0` (first of 5)", out)
+        self.assertIn("> Bash: Find foo 0: `rg foo0`\n> Bash: Find foo 1: `rg foo1`", out)
+        self.assertIn("> Grep: foo0\n> Grep: foo1\n> Bash: `` echo `date` ``", out)
 
 
 class TestReports(unittest.TestCase):
@@ -358,8 +361,9 @@ class TestBuild(BuildCase):
         shop = self.dst / "code-shop"
         names = sorted(p.name for p in shop.glob("*.md"))
         self.assertEqual(len(names), 2)
-        self.assertTrue(any("Cart fix (s1)" in n for n in names))
-        self.assertTrue(any("From file (s2)" in n for n in names))
+        self.assertEqual(names, ["2026-12-01 s1.md", "2026-12-02 s2.md"])
+        self.assertTrue((shop / "2026-12-01 s1.md").read_text().startswith("# Cart fix\n"))
+        self.assertTrue((shop / "2026-12-02 s2.md").read_text().startswith("# From file\n"))
         agents = list(shop.glob("*/agents/*.md"))
         self.assertEqual(len(agents), 2)
         self.assertTrue((self.dst / "home").is_dir())

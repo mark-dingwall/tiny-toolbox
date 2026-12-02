@@ -40,6 +40,7 @@ COMMAND_START = re.compile(r"\s*<command-(name|message|args)>")  # a record that
 PATH_KEYS = ("file_path", "notebook_path")
 ARG_KEYS = ("description", "command", "pattern", "query", "url", "prompt", "skill", "plan", "message")
 TOOL_LINE_MAX = 120
+COMMAND_MAX = 200
 COLLAPSE_AFTER = 3
 OUTPUT_LINES = 20
 
@@ -214,6 +215,22 @@ class Item:
         self.kind, self.text, self.ts, self.tool = kind, text, ts, tool
 
 
+def code_span(text: str) -> str:
+    return "`` %s ``" % text if "`" in text else "`%s`" % text
+
+
+def tool_summary(name: str, inp: dict, cwd: str) -> Tuple[str, str]:
+    """(label, detail) for a tool line. A shell command is both: its description, then the command itself."""
+    command = inp.get("command")
+    if isinstance(command, str) and command.strip():
+        cmd = code_span(one_line(command, COMMAND_MAX))
+        desc = inp.get("description")
+        if isinstance(desc, str) and desc.strip():
+            return one_line(desc, TOOL_LINE_MAX), cmd
+        return cmd, ""
+    return one_line(tool_arg(name, inp, cwd), TOOL_LINE_MAX), ""
+
+
 def tool_arg(name: str, inp: dict, cwd: str) -> str:
     for key in PATH_KEYS:
         if isinstance(inp.get(key), str):
@@ -380,19 +397,21 @@ class Conversation:
                 how = " → report below"
             else:
                 how = ""
-            self.add("tool", "> %s (%s): %s%s" % (name, kind, one_line(desc, TOOL_LINE_MAX), how), ts, tool=name)
+            self.add("tool", "> %s (%s): %s%s" % (name, kind, one_line(desc, TOOL_LINE_MAX), how), ts, tool="%s\0%s" % (name, desc))
             return
         if name == "Workflow":
             tur = tur if isinstance(tur, dict) else {}
             wname = tur.get("workflowName") or "workflow"
             summary = tur.get("summary") or ""
-            self.add("tool", "> Workflow %s: %s (background)" % (wname, one_line(summary, TOOL_LINE_MAX)), ts, tool=name)
+            self.add("tool", "> Workflow %s: %s (background)" % (wname, one_line(summary, TOOL_LINE_MAX)), ts, tool="%s\0%s" % (name, wname))
             tid = tur.get("taskId")
             if tid and tid not in self.last_notification:
                 self._workflow_result(tid)
             return
-        arg = one_line(tool_arg(name, inp, cwd), TOOL_LINE_MAX)
-        self.add("tool", "> %s%s" % (name, ": " + arg if arg else ""), ts, tool=name)
+        label, detail = tool_summary(name, inp, cwd)
+        text = "> %s%s%s" % (name, ": " + label if label else "", ": " + detail if detail else "")
+        # consecutive calls collapse only when tool and label match, so distinct commands stay visible
+        self.add("tool", text, ts, tool="%s\0%s" % (name, label))
 
     def _workflow_result(self, tid: str, fallback: Optional[str] = None) -> bool:
         wf = self.workflows.get(tid)
@@ -563,16 +582,20 @@ def render_items(items: List[Item], me_label: str = "Me") -> str:
             out.append("## Claude")
             section = "claude"
         if it.kind == "tool":
-            j = i
-            while j < len(items) and items[j].kind == "tool" and items[j].tool == it.tool:
-                j += 1
-            run = j - i
-            if run > COLLAPSE_AFTER:
-                first = it.text[len("> " + it.tool):].lstrip(":").strip()
-                out.append("> %s ×%d: %s" % (it.tool, run, first))
-            else:
-                out.append("\n".join(x.text for x in items[i:j]))
-            i = j
+            # consecutive tool lines form one block; identical runs of more than COLLAPSE_AFTER become one line
+            lines = []
+            while i < len(items) and items[i].kind == "tool":
+                j = i
+                while j < len(items) and items[j].kind == "tool" and items[j].tool == items[i].tool:
+                    j += 1
+                run = j - i
+                if run > COLLAPSE_AFTER:
+                    name = items[i].tool.split("\0")[0]
+                    lines.append(items[i].text.replace("> " + name, "> %s ×%d" % (name, run), 1) + " (first of %d)" % run)
+                else:
+                    lines.extend(x.text for x in items[i:j])
+                i = j
+            out.append("\n".join(lines))
             continue
         out.append(it.text)
         i += 1
@@ -663,7 +686,7 @@ class Session:
     @property
     def stem(self) -> str:
         day = self.start.strftime("%Y-%m-%d") if self.start else "undated"
-        return "%s %s (%s)" % (day, safe_name(self.title), self.id[:8])
+        return "%s %s" % (day, self.id[:8])  # stable across builds: titles change, ids and start dates don't
 
     @staticmethod
     def agent_file(agent: dict) -> str:
@@ -792,6 +815,8 @@ Each session file is one Claude Code conversation between me and Claude, oldest 
   repeated calls collapsed (`> Bash ×7: …`), and notifications.
 - **### Plan**, **### Questions and my answers**, **### Report** and **### Workflow result** blocks are kept in full:
   plans Claude proposed, questions it asked me, and the final reports of subagents and workflows it ran.
+- Session files are named by start date and session id (e.g. `2026-12-02 1a2b3c4d.md`), so the names stay the same
+  from build to build. The title is the file's first line and is listed in this index.
 - Subagent and workflow transcripts are in a folder named after the session file, linked from its header.
 - Tool output is mostly left out. Where I edited or rewound a message, both versions may appear.
 - **Ignore `.old/` and `.building-*` folders.** They hold earlier, stale builds.

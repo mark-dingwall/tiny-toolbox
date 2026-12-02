@@ -2,8 +2,14 @@
 
 Nits and ideas from code review that weren't worth doing yet. None of them lose data or break the output.
 
+## Features
+
+- A `--watch` argument that keeps cccp running and auto-updating `~/Documents/claude-transcripts` in realtime.
+- A config (gitignored, with .example template) file that moves hardcoded things (e.g. output directory) into user-editable settings.
+
 ## Output
 
+- If total size of `.old` is > 100MB (or whatever is set in config, once that is implemented), consider suggesting a `--cull`.
 - **Compaction summaries are large.** Each is 15–27 KB and repeats the transcript, and an LLM reader still reads `<details>` blocks. Consider cutting them to the first N lines.
 - **Rejected plans are kept in full.** There are 11 so far, often nearly the same as the plan approved after them. Consider a short diff or only their first lines.
 - **Workflow agents are sorted by agent id.** Journal order or phase order would read better, in the workflow file and in the session header.
