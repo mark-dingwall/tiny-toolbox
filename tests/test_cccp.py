@@ -1,0 +1,347 @@
+"""Tests for cccp. All transcript data here is made up."""
+import datetime as dt
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+cccp = SourceFileLoader("cccp", str(ROOT / "cccp")).load_module()
+
+HOME = Path("/Users/tester")
+CWD = "/Users/tester/code/shop"
+TS = "2026-12-01T01:00:00.000Z"
+
+
+# --- record builders ---------------------------------------------------------
+
+def human(text, ts=TS, cwd=CWD):
+    return {"type": "user", "origin": {"kind": "human"}, "timestamp": ts, "cwd": cwd,
+            "message": {"role": "user", "content": text}}
+
+
+def plain(text, **extra):
+    rec = {"type": "user", "timestamp": TS, "cwd": CWD, "message": {"role": "user", "content": text}}
+    rec.update(extra)
+    return rec
+
+
+def said(text, ts=TS, cwd=CWD, tools=()):
+    content = [{"type": "text", "text": text}] if text else []
+    for i, (name, inp) in enumerate(tools):
+        content.append({"type": "tool_use", "id": inp.pop("_id", "tu_%s_%d" % (name, i)), "name": name, "input": inp})
+    return {"type": "assistant", "timestamp": ts, "cwd": cwd, "message": {"role": "assistant", "content": content}}
+
+
+def call(name, tid, **inp):
+    inp["_id"] = tid
+    return said("", tools=[(name, inp)])
+
+
+def result(tid, text, is_error=False, tur=None):
+    rec = {"type": "user", "timestamp": TS, "cwd": CWD, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": text, "is_error": is_error}]}}
+    if tur is not None:
+        rec["toolUseResult"] = tur
+    return rec
+
+
+def peer(aid, report=None, body=None):
+    origin = {"kind": "peer", "from": aid, "senderTaskId": aid, "handbackToolUseId": "toolu_own_" + aid}
+    if report:
+        origin["handbackReportText"] = report
+    if body:
+        origin["body"] = body
+    return {"type": "user", "isMeta": True, "origin": origin, "timestamp": TS, "cwd": CWD,
+            "message": {"role": "user", "content": "Another Claude session sent a message: ..."}}
+
+
+def notification(tid, result_text=None, summary="Agent finished"):
+    body = "<task-notification>\n<task-id>%s</task-id>\n<status>completed</status>\n<summary>%s</summary>\n" % (tid, summary)
+    if result_text is not None:
+        body += "<result>%s</result>\n" % result_text
+    body += "</task-notification>"
+    return {"type": "user", "origin": {"kind": "task-notification"}, "timestamp": TS, "cwd": CWD,
+            "message": {"role": "user", "content": body}}
+
+
+def queued(kind, prompt="", **origin):
+    origin["kind"] = kind
+    return {"type": "attachment", "timestamp": TS, "cwd": CWD,
+            "attachment": {"type": "queued_command", "prompt": prompt, "origin": origin, "humanTurn": kind == "human"}}
+
+
+def md(records, **kw):
+    conv = cccp.Conversation(records, **kw)
+    return cccp.render_items(conv.build())
+
+
+# --- conversation rendering ---------------------------------------------------
+
+class TestMessages(unittest.TestCase):
+    def test_me_and_claude_sections_with_local_time(self):
+        out = md([human("hello <system-reminder>noise</system-reminder>"), said("hi there")])
+        stamp = cccp.parse_ts(TS).strftime("%H:%M")
+        self.assertIn("## Me (%s)\n\nhello" % stamp, out)
+        self.assertIn("## Claude\n\nhi there", out)
+        self.assertNotIn("noise", out)
+
+    def test_queued_human_attachment_is_me(self):
+        out = md([said("working"), queued("human", "also check the wiki")])
+        self.assertIn("## Me", out)
+        self.assertIn("also check the wiki", out)
+
+    def test_slash_command_and_bash_with_output(self):
+        out = md([
+            plain("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args>UV-1</command-args>"),
+            plain("<bash-input>ls</bash-input>"),
+            plain("<bash-stdout>a.txt\nb.txt</bash-stdout><bash-stderr>warn</bash-stderr>"),
+        ])
+        self.assertIn("/clear UV-1", out)
+        self.assertIn("!ls\n\n```\na.txt\nb.txt\nwarn\n```", out)
+        self.assertEqual(out.count("## Me"), 1)
+
+    def test_local_command_stdout_is_a_quote_not_me(self):
+        out = md([plain("<command-name>/mcp</command-name>"),
+                  plain("<local-command-stdout>Reconnected.</local-command-stdout>")])
+        self.assertIn("> output: Reconnected.", out)
+        self.assertNotIn("Me (", out.split("> output")[1])
+
+    def test_image_placeholder(self):
+        rec = human("")
+        rec["message"]["content"] = [{"type": "image", "source": {}}, {"type": "text", "text": "see this"}]
+        self.assertIn("see this\n\n[image]", md([rec]))
+
+    def test_interrupt_and_meta_dropped(self):
+        out = md([plain("[Request interrupted by user]"), plain("caveat", isMeta=True)])
+        self.assertEqual(out.strip(), "")
+
+    def test_rejected_plan_with_and_without_words(self):
+        rej = cccp.REJECTED + " The tool use was rejected."
+        out = md([
+            call("ExitPlanMode", "p1", plan="Plan A"),
+            result("p1", rej + " To tell you how to proceed, the user said:\nreview it first", is_error=True),
+            call("ExitPlanMode", "p2", plan="Plan B"),
+            result("p2", rej + " STOP what you are doing.", is_error=True),
+            call("ExitPlanMode", "p3", plan="Plan C"),
+            result("p3", "User has approved your plan. You can now start coding."),
+        ])
+        self.assertIn("### Plan (rejected)\n\nPlan A", out)
+        self.assertIn("(rejected plan) review it first", out)
+        self.assertIn("> plan rejected", out)
+        self.assertIn("### Plan (approved)\n\nPlan C", out)
+
+    def test_failed_bash_is_not_me(self):
+        out = md([call("Bash", "b1", command="false", description="Fail"),
+                  result("b1", "Exit code 1", is_error=True)])
+        self.assertNotIn("## Me", out)
+
+    def test_question_answers(self):
+        tur = {"questions": [{"question": "Which?"}], "answers": {"Which?": "Python"}}
+        out = md([call("AskUserQuestion", "q1", questions=[]), result("q1", "answered", tur=tur)])
+        self.assertIn("**Q:** Which?\n\n**A:** Python", out)
+
+    def test_compaction(self):
+        out = md([{"type": "system", "subtype": "compact_boundary"},
+                  plain("Summary of earlier work", isCompactSummary=True)])
+        self.assertIn("(context compacted)", out)
+        self.assertIn("<details>", out)
+        self.assertIn("Summary of earlier work", out)
+
+    def test_tool_lines_and_collapse(self):
+        recs = [call("Read", "r1", file_path=CWD + "/src/a.ts")]
+        recs += [call("Bash", "b%d" % i, command="x", description="Step %d" % i) for i in range(5)]
+        recs += [call("Grep", "g%d" % i, pattern="foo%d" % i) for i in range(2)]
+        out = md(recs)
+        self.assertIn("> Read: src/a.ts", out)
+        self.assertIn("> Bash ×5: Step 0", out)
+        self.assertIn("> Grep: foo0\n> Grep: foo1", out)
+
+
+class TestReports(unittest.TestCase):
+    def launch(self, aid, desc, tid):
+        return [call("Agent", tid, description=desc, prompt="go", run_in_background=True),
+                result(tid, "Async agent launched successfully.",
+                       tur={"status": "async_launched", "agentId": aid, "description": desc})]
+
+    def test_foreground_report(self):
+        out = md([call("Agent", "t1", description="Look", prompt="go"),
+                  result("t1", "delivered", tur={"agentId": "a1", "description": "Look",
+                                                 "handbackReport": {"text": "found it", "toolUseId": "x"}})])
+        self.assertIn("→ report below", out)
+        self.assertIn("### Report: Look\n\nfound it", out)
+
+    def test_peer_handback_matched_by_agent_id_and_notification_ignored(self):
+        out = md(self.launch("a1", "Review", "t1") + [
+            peer("a1", report="[harness: subagent output matched x]\nall good"),
+            notification("a1", "all good (again)"),
+        ])
+        self.assertIn("(background)", out)
+        self.assertIn("### Report: Review\n\nall good", out)
+        self.assertEqual(out.count("### Report"), 1)
+        self.assertNotIn("harness", out)
+
+    def test_queued_peer_attachment_report(self):
+        out = md(self.launch("a2", "Gaps", "t2") + [
+            queued("peer", "<agent-message from=\"a2\">\n  indented preamble", **{
+                "from": "a2", "handbackReportText": "the gaps"})])
+        self.assertIn("### Report: Gaps\n\nthe gaps", out)
+        self.assertNotIn("preamble", out)
+
+    def test_continued_agent_reports_twice(self):
+        out = md(self.launch("a3", "Twice", "t3") + [peer("a3", report="first"), peer("a3", report="second")])
+        self.assertEqual(out.count("### Report: Twice"), 2)
+
+    def test_notification_report_last_one_wins_and_interim_skipped(self):
+        out = md(self.launch("a4", "Bg", "t4") + [
+            notification("a4", "This agent has not reported yet: waiting"),
+            notification("a4", "early result"),
+            notification("a4", "final result"),
+        ])
+        self.assertIn("### Report: Bg\n\nfinal result", out)
+        self.assertNotIn("early result", out)
+        self.assertNotIn("not reported yet", out)
+
+    def test_unmatched_report_is_shown(self):
+        out = md([notification("zz9", "side agent says hi", summary="Agent \"x\" finished")])
+        self.assertIn("side agent says hi", out)
+
+    def test_peer_message_without_report(self):
+        out = md([peer("a5", body="quick question")])
+        self.assertIn("### Message from agent", out)
+        self.assertIn("quick question", out)
+
+    def test_plain_notification_line(self):
+        out = md([notification("bx1", None, summary="Background command done")])
+        self.assertIn("> [notification: Background command done]", out)
+
+    def test_workflow_result_from_json(self):
+        wf = {"taskId": "w1", "workflowName": "audit", "result": {"verdict": "ok"}}
+        out = md([call("Workflow", "wfc", script="..."),
+                  result("wfc", "Workflow launched", tur={"status": "async_launched", "taskId": "w1",
+                                                          "workflowName": "audit", "summary": "Audit all"}),
+                  notification("w1", "truncated…")], workflows={"w1": wf})
+        self.assertIn("> Workflow audit: Audit all (background)", out)
+        self.assertIn("### Workflow result: audit", out)
+        self.assertIn("**verdict:** ok", out)
+        self.assertNotIn("truncated", out)
+
+
+# --- helpers ------------------------------------------------------------------
+
+class TestHelpers(unittest.TestCase):
+    def test_parse_ts_z_on_39(self):
+        self.assertIsNotNone(cccp.parse_ts("2026-12-02T01:09:39.353Z"))
+
+    def test_out_name(self):
+        self.assertEqual(cccp.out_name(str(HOME), HOME), "home")
+        self.assertEqual(cccp.out_name(CWD, HOME), "code-shop")
+        self.assertEqual(cccp.out_name("/tmp/x", HOME), "root-tmp-x")
+
+    def test_lenient_jsonl(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.jsonl"
+            p.write_text('{"a": 1}\nnot json\n{"b": 2')
+            self.assertEqual(cccp.load_jsonl(p), [{"a": 1}])
+
+    def test_index_links_with_spaces(self):
+        self.assertEqual(cccp.md_link("t", "a b/c d.md"), "[t](<a b/c d.md>)")
+
+
+# --- whole builds ---------------------------------------------------------------
+
+def write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+
+class BuildCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.home = self.tmp / "home"
+        self.src = self.home / ".claude" / "projects"
+        self.dst = self.home / "Documents" / "claude-transcripts"
+        shop = str(self.home / "code" / "shop")
+        proj = self.src / cccp.slugify(shop)
+        # session starts in a subfolder, then moves: the folder name must still come from the matching cwd
+        write_jsonl(proj / "s1.jsonl", [
+            human("fix the cart", ts="2026-12-01T01:00:00Z", cwd=shop + "/web"),
+            said("on it", ts="2026-12-01T01:01:00Z", cwd=shop),
+            {"type": "custom-title", "customTitle": "Cart fix"},
+        ])
+        write_jsonl(proj / "s2.jsonl", [human("second", ts="2026-12-02T01:00:00Z", cwd=shop)])
+        (proj / "s2").mkdir()
+        (proj / "s2" / "custom-title.json").write_text(json.dumps({"customTitle": "From file"}))
+        for aid in ("aaaa1111x", "bbbb2222y"):  # same description, different agents
+            write_jsonl(proj / "s1" / "subagents" / ("agent-%s.jsonl" % aid), [plain("do it"), said("done")])
+            (proj / "s1" / "subagents" / ("agent-%s.meta.json" % aid)).write_text(
+                json.dumps({"agentType": "general-purpose", "description": "Same job"}))
+        (proj / "memory").mkdir()
+        (proj / "memory" / "note.md").write_text("remember this")
+        write_jsonl(self.src / cccp.slugify(str(self.home)) / "h1.jsonl", [human("hi", cwd=str(self.home))])
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def run_build(self, minute):
+        return cccp.build(src=self.src, dst=self.dst, home=self.home, now=dt.datetime(2026, 12, 3, 9, minute, 0))
+
+
+class TestBuild(BuildCase):
+    def test_layout_titles_agents_index(self):
+        self.run_build(0)
+        shop = self.dst / "code-shop"
+        names = sorted(p.name for p in shop.glob("*.md"))
+        self.assertEqual(len(names), 2)
+        self.assertTrue(any("Cart fix (s1)" in n for n in names))
+        self.assertTrue(any("From file (s2)" in n for n in names))
+        agents = list(shop.glob("*/agents/*.md"))
+        self.assertEqual(len(agents), 2)
+        self.assertTrue((self.dst / "home").is_dir())
+        self.assertEqual((shop / "memory" / "note.md").read_text(), "remember this")
+        index = (self.dst / "INDEX.md").read_text()
+        self.assertIn("code-shop/", index)
+        self.assertIn("](<code-shop/", index)
+        self.assertIn("Ignore `.old/`", index)
+
+    def test_rotation_cull_and_first_run_without_built_at(self):
+        legacy = self.dst / "recipe-vault"
+        legacy.mkdir(parents=True)
+        (legacy / "x.md").write_text("old cct output")
+        past = time.mktime(dt.datetime(2026, 12, 2, 8, 0, 0).timetuple())
+        os.utime(legacy, (past, past))
+
+        self.run_build(0)
+        self.run_build(5)
+        olds = sorted(p.name for p in (self.dst / ".old").iterdir())
+        self.assertEqual(olds, ["2026-12-02T08-00-00", "2026-12-03T09-00-00"])
+        self.assertTrue((self.dst / ".old" / "2026-12-02T08-00-00" / "recipe-vault" / "x.md").exists())
+        self.assertEqual((self.dst / ".built-at").read_text().strip(), "2026-12-03T09-05-00")
+
+        gone = cccp.cull(self.dst, 1)
+        self.assertEqual([p.name for p in gone], ["2026-12-02T08-00-00"])
+        self.assertEqual([p.name for p in (self.dst / ".old").iterdir()], ["2026-12-03T09-00-00"])
+        with self.assertRaises(ValueError):
+            cccp.cull(self.dst, -1)
+
+    def test_failed_build_leaves_output_untouched(self):
+        self.run_build(0)
+        before = (self.dst / "INDEX.md").read_text()
+        original = cccp.render_index
+        cccp.render_index = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            with self.assertRaises(RuntimeError):
+                self.run_build(5)
+        finally:
+            cccp.render_index = original
+        self.assertEqual((self.dst / "INDEX.md").read_text(), before)
+        self.assertEqual(list(self.dst.glob(".building-*")), [])
+        self.assertFalse((self.dst / ".old").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
