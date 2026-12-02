@@ -117,7 +117,7 @@ class TestMessages(unittest.TestCase):
         out = md([{"type": "system", "subtype": "local_command", "timestamp": TS,
                    "content": "<command-name>/btw</command-name>\n<command-args>why is it slow?</command-args>"},
                   {"type": "system", "subtype": "local_command", "timestamp": TS,
-                   "content": "<local-command-stdout>Because.</local-command-stdout>"}])
+                   "content": "<local-command-stdout>\x1b[1mBecause.\x1b[22m</local-command-stdout>"}])
         self.assertIn("## Me", out)
         self.assertIn("/btw why is it slow?", out)
         self.assertIn("> output: Because.", out)
@@ -125,6 +125,10 @@ class TestMessages(unittest.TestCase):
     def test_slash_command_with_human_origin(self):
         out = md([human("<command-message>statusline</command-message>\n<command-name>/statusline</command-name>")])
         self.assertIn("/statusline", out)
+
+    def test_prose_mentioning_command_tag_keeps_its_text(self):
+        out = md([human("Why does <command-name>/foo</command-name> break? Long explanation here.")])
+        self.assertIn("Long explanation here.", out)
 
     def test_first_prompt_skips_commands(self):
         conv = cccp.Conversation([plain("<command-name>/clear</command-name>"), human("real question")])
@@ -398,6 +402,7 @@ class TestBuild(BuildCase):
 
     def test_interrupted_move_says_where_files_are(self):
         self.run_build(0)
+        (self.dst / "code-shop" / "marker.txt").write_text("from build 1")
         real_move, calls = shutil.move, []
 
         def flaky(a, b):
@@ -414,8 +419,10 @@ class TestBuild(BuildCase):
             cccp.shutil.move = real_move
         self.assertIn("previous output:", err.getvalue())
         self.assertIn("new output:", err.getvalue())
-        # every file is still somewhere: in .old, the new tree, or the output
-        self.assertTrue(list(self.dst.rglob("INDEX.md")))
+        # nothing lost: the first build's marker is in the output or .old, and the new tree is kept
+        marked = [p for p in self.dst.rglob("marker.txt") if ".building-" not in str(p)]
+        self.assertEqual(len(marked), 1)
+        self.assertEqual(len(list(self.dst.glob(".building-*"))), 1)
 
     def test_failed_build_leaves_output_untouched(self):
         self.run_build(0)

@@ -35,6 +35,8 @@ WRAPPER_RE = re.compile(
     r"command-name|command-message|command-args)>.*?</\1>",
     re.S,
 )
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # terminal colour codes in command output
+COMMAND_START = re.compile(r"\s*<command-(name|message|args)>")  # a record that *is* a slash command
 PATH_KEYS = ("file_path", "notebook_path")
 ARG_KEYS = ("description", "command", "pattern", "query", "url", "prompt", "skill", "plan", "message")
 TOOL_LINE_MAX = 120
@@ -434,7 +436,7 @@ class Conversation:
         if rec.get("isMeta") or (not texts and not images):
             return
         raw = "\n\n".join(texts)
-        if kind == "human" and "<command-name>" not in raw:
+        if kind == "human" and not COMMAND_START.match(raw):
             self.me(self._with_images(clean(raw), images), ts)
         elif kind == "human":
             self._no_origin(raw, images, ts)
@@ -448,7 +450,7 @@ class Conversation:
         return (text + ("\n\n" if text else "") + " ".join(["[image]"] * images)).strip()
 
     def _no_origin(self, raw: str, images: int, ts) -> None:
-        if "<command-name>" in raw:
+        if COMMAND_START.match(raw):
             name = (tag(raw, "command-name") or "").strip()
             args = (tag(raw, "command-args") or "").strip()
             self.me(("%s %s" % (name if name.startswith("/") else "/" + name, args)).strip(), ts)
@@ -459,7 +461,7 @@ class Conversation:
             if out:
                 self.add("me_extra", fence(out), ts)
         elif "<local-command-stdout>" in raw:
-            out = (tag(raw, "local-command-stdout") or "").strip()
+            out = ANSI.sub("", tag(raw, "local-command-stdout") or "").strip()
             if out:
                 self.add("me_extra", "> output: " + one_line(out, 300), ts)
         elif raw.strip().startswith("[Request interrupted"):
@@ -816,7 +818,7 @@ def render_index(projects: List[Project], stamp: str, has_global: bool = False) 
         if p.sessions:
             out.append("\n| Date | Session | First message | Turns | PRs |\n|---|---|---|---|---|")
             for s in p.sessions:
-                first = one_line(s.conv.first_prompt, 100).replace("|", "\\|")
+                first = one_line(s.conv.first_prompt or s.conv.first_any, 100).replace("|", "\\|")
                 prs = " ".join("#" + u.rstrip("/").rsplit("/", 1)[-1] for u in s.prs)
                 out.append("| %s | %s | %s | %d | %s |" % (
                     s.start.strftime("%Y-%m-%d") if s.start else "?",
