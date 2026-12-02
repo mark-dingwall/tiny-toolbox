@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import os
 import re
 import shutil
 import sys
@@ -124,6 +123,25 @@ def strip_harness(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def demote(text: str) -> str:
+    """Turn #, ## and ### headings (outside code fences) into ####, so ## Me / ## Claude stay the only turn markers."""
+    out, fenced = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            line = re.sub(r"^#{1,3}(\s+\S)", r"####\1", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def workflow_body(wf: dict) -> Optional[str]:
+    res = wf.get("result")
+    if res is None:
+        return None
+    return demote(res if isinstance(res, str) else render_value(res))
+
+
 def tag(text: str, name: str) -> Optional[str]:
     m = re.search(r"<%s>(.*?)</%s>" % (name, name), text, re.S)
     return m.group(1) if m else None
@@ -214,18 +232,20 @@ class Conversation:
     """Turns the records of one transcript into Items."""
 
     def __init__(self, records: List[dict], agent_mode: bool = False,
-                 workflows: Optional[Dict[str, dict]] = None):
+                 workflows: Optional[Dict[str, dict]] = None, agent_desc: Optional[Dict[str, str]] = None):
         self.records = records
         self.agent_mode = agent_mode
         self.workflows = workflows or {}          # taskId -> workflow info
         self.items: List[Item] = []
         self.results: Dict[str, Tuple[dict, Any]] = {}   # tool_use_id -> (tool_result block, toolUseResult)
         self.uses: Dict[str, dict] = {}                  # tool_use_id -> tool_use block
-        self.agent_desc: Dict[str, str] = {}             # agentId -> description
+        self.agent_desc: Dict[str, str] = dict(agent_desc or {})  # agentId -> description
+        self.reports_shown: set = set()                  # (agentId, text) already rendered
         self.peer_reported: set = set()                  # agentIds with a peer/foreground hand-back
         self.last_notification: Dict[str, int] = {}      # task id -> index of last usable notification
         self.workflow_shown: set = set()
-        self.first_prompt = ""
+        self.first_prompt = ""   # first real message, for titles and the index
+        self.first_any = ""      # first message of any kind, e.g. a lone /clear
         self.agent_prompt_done = False
         self._prepass()
 
@@ -292,9 +312,19 @@ class Conversation:
         text = text.strip()
         if not text:
             return
-        if not self.first_prompt:
+        if not self.first_prompt and not text.startswith(("/", "!", "(rejected")):
             self.first_prompt = one_line(text, 100)
-        self.add("me", text, ts)
+        self.first_any = self.first_any or one_line(text, 100)
+        self.add("me", demote(text), ts)
+
+    def report(self, label: str, aid: str, text: str, ts=None) -> None:
+        """A subagent's report, once per (agent, text): the same hand-back can arrive by two routes."""
+        text = strip_harness(text)
+        key = (aid, text)
+        if aid and key in self.reports_shown:
+            return
+        self.reports_shown.add(key)
+        self.add("block", "### Report: %s\n\n%s" % (label, demote(text)), ts)
 
     def build(self) -> List[Item]:
         for i, rec in enumerate(self.records):
@@ -308,6 +338,8 @@ class Conversation:
                 self._attachment(rec, ts)
             elif t == "system" and rec.get("subtype") == "compact_boundary":
                 self.add("note", "---\n*(context compacted)*")
+            elif t == "system" and rec.get("subtype") == "local_command":
+                self._no_origin(str(rec.get("content") or ""), 0, ts)  # some slash commands are stored here
         return self.items
 
     # assistant records: text and tool calls
@@ -317,7 +349,7 @@ class Conversation:
         for b in blocks_of((rec.get("message") or {}).get("content")):
             bt = b.get("type")
             if bt == "text":
-                self.add("claude", clean(b.get("text", "")), ts)
+                self.add("claude", demote(clean(b.get("text", ""))), ts)
             elif bt == "tool_use":
                 self._tool_use(b, cwd, ts)
 
@@ -329,7 +361,7 @@ class Conversation:
             text = result_text(res) if res else ""
             status = "rejected" if res.get("is_error") else ("approved" if text.startswith(APPROVED) else "no answer")
             plan = inp.get("plan") or ""
-            self.add("block", "### Plan (%s)\n\n%s" % (status, plan.strip()) if plan else "> ExitPlanMode (%s)" % status)
+            self.add("block", "### Plan (%s)\n\n%s" % (status, demote(plan.strip())) if plan else "> ExitPlanMode (%s)" % status)
             return
         if name == "AskUserQuestion":
             return  # shown with its answers when the result arrives
@@ -364,11 +396,10 @@ class Conversation:
         wf = self.workflows.get(tid)
         if tid in self.workflow_shown:
             return True
-        if wf and wf.get("result") is not None:
-            body = wf["result"] if isinstance(wf["result"], str) else render_value(wf["result"])
-        elif fallback:
-            body = fallback
-        else:
+        body = workflow_body(wf) if wf else None
+        if body is None and fallback:
+            body = demote(fallback)
+        if body is None:
             return False
         name = (wf or {}).get("workflowName") or tid
         self.add("block", "### Workflow result: %s\n\n%s" % (name, body))
@@ -379,7 +410,7 @@ class Conversation:
     def _user(self, i: int, rec: dict, ts) -> None:
         if rec.get("isCompactSummary"):
             self.add("block", "<details><summary>Summary of the conversation so far (written at compaction)</summary>\n\n%s\n\n</details>"
-                     % self._text_of(rec).strip())
+                     % demote(self._text_of(rec).strip()))
             return
         origin = self._origin(rec)
         kind = origin.get("kind")
@@ -403,14 +434,18 @@ class Conversation:
         if rec.get("isMeta") or (not texts and not images):
             return
         raw = "\n\n".join(texts)
-        if kind == "human":
+        if kind == "human" and "<command-name>" not in raw:
             self.me(self._with_images(clean(raw), images), ts)
+        elif kind == "human":
+            self._no_origin(raw, images, ts)
         elif kind is None:
             self._no_origin(raw, images, ts)
 
     @staticmethod
     def _with_images(text: str, images: int) -> str:
-        return (text + ("\n\n" if text else "") + " ".join(["[image]"] * images)).strip() if images else text
+        if not images or "[Image #" in text:  # Claude Code already marks pasted images in the text
+            return text
+        return (text + ("\n\n" if text else "") + " ".join(["[image]"] * images)).strip()
 
     def _no_origin(self, raw: str, images: int, ts) -> None:
         if "<command-name>" in raw:
@@ -456,16 +491,16 @@ class Conversation:
             hb = tur.get("handbackReport")
             if isinstance(hb, dict) and hb.get("text"):
                 desc = tur.get("description") or (use.get("input") or {}).get("description") or ""
-                self.add("block", "### Report: %s\n\n%s" % (desc, strip_harness(hb["text"])), ts)
+                self.report(desc, tur.get("agentId") or "", hb["text"], ts)
 
     def _peer(self, origin: dict, ts) -> None:
         aid = origin.get("from") or origin.get("senderTaskId") or ""
         label = self.agent_desc.get(aid) or origin.get("name") or aid[:8]
         report = origin.get("handbackReportText")
         if report:
-            self.add("block", "### Report: %s\n\n%s" % (label, strip_harness(report)), ts)
+            self.report(label, aid, report, ts)
         elif origin.get("body"):
-            self.add("block", "### Message from agent %s\n\n%s" % (label, strip_harness(str(origin["body"]))), ts)
+            self.add("block", "### Message from agent %s\n\n%s" % (label, demote(strip_harness(str(origin["body"])))), ts)
 
     def _task_notification(self, i: int, text: str) -> None:
         for tid, res, summary in self._notifications(text):
@@ -475,14 +510,18 @@ class Conversation:
                 if tid in self.workflow_shown:
                     continue
             elif res and tid and tid not in self.peer_reported and self.last_notification.get(tid) == i:
-                label = self.agent_desc.get(tid) or summary
-                self.add("block", "### Report: %s\n\n%s" % (label, strip_harness(res)))
+                self.report(self.agent_desc.get(tid) or self._label_from_summary(summary), tid, res)
                 continue
             elif res and not tid:
-                self.add("block", "### Report: %s\n\n%s" % (summary, strip_harness(res)))
+                self.report(self._label_from_summary(summary), "", res)
                 continue
             if not res:
                 self.add("note", "> [notification: %s]" % one_line(summary, 160))
+
+    @staticmethod
+    def _label_from_summary(summary: str) -> str:
+        m = re.match(r'Agent "(.*)" (finished|completed|failed|stopped)', summary)
+        return m.group(1) if m else summary
 
     def _attachment(self, rec: dict, ts) -> None:
         att = rec.get("attachment") or {}
@@ -558,7 +597,8 @@ class Session:
             if r.get("type") == "frame-link" and r.get("title") and r.get("frameUrl"))
         self.workflows = self._load_workflows()
         self.agents = self._load_agents()
-        self.conv = Conversation(self.records, workflows={w["taskId"]: w for w in self.workflows if w.get("taskId")})
+        self.conv = Conversation(self.records, workflows={w["taskId"]: w for w in self.workflows if w.get("taskId")},
+                                 agent_desc={a["id"]: a["label"] for a in self.agents})
         self.items = self.conv.build()
         self.turns = sum(1 for it in self.items if it.kind == "me")
         self.title = self._title()
@@ -589,7 +629,7 @@ class Session:
                 ai = r["aiTitle"]
         if ai:
             return ai
-        return one_line(self.conv.first_prompt, 60) if self.conv.first_prompt else "untitled"
+        return one_line(self.conv.first_prompt or self.conv.first_any, 60) or "untitled"
 
     def _load_workflows(self) -> List[dict]:
         out = []
@@ -623,8 +663,12 @@ class Session:
         day = self.start.strftime("%Y-%m-%d") if self.start else "undated"
         return "%s %s (%s)" % (day, safe_name(self.title), self.id[:8])
 
+    @staticmethod
+    def agent_file(agent: dict) -> str:
+        return "%s (%s).md" % (safe_name(agent["label"]), agent["id"][:8])
+
     def agent_rel(self, agent: dict) -> str:
-        return "%s/agents/%s (%s).md" % (self.stem, safe_name(agent["label"]), agent["id"][:8])
+        return "%s/agents/%s" % (self.stem, self.agent_file(agent))
 
     def workflow_rel(self, wf: dict) -> str:
         return "%s/workflows/%s (%s).md" % (self.stem, safe_name(wf.get("workflowName") or "workflow"), wf["runId"][3:11])
@@ -677,7 +721,7 @@ def render_agent(s: Session, agent: dict) -> str:
     if meta.get("model"):
         h.append("- **Model:** %s" % meta["model"])
     h.append("- **Agent id:** %s" % agent["id"])
-    return "\n".join(h) + "\n\n" + render_items(items, me_label="Prompt from the main session")
+    return "\n".join(h) + "\n\n" + render_items(items, me_label="Prompt to this agent")
 
 
 def render_workflow(s: Session, wf: dict) -> str:
@@ -695,10 +739,10 @@ def render_workflow(s: Session, wf: dict) -> str:
     agents = [a for a in s.agents if a["workflow"] == wf["runId"]]
     if agents:
         parts.append("## Agents\n\n" + "\n".join(
-            "- %s%s" % (md_link(a["label"], "../agents/%s (%s).md" % (safe_name(a["label"]), a["id"][:8])),
+            "- %s%s" % (md_link(a["label"], "../agents/" + s.agent_file(a)),
                         " (%s)" % a["phase"] if a["phase"] else "") for a in agents))
-    if wf.get("result") is not None:
-        body = wf["result"] if isinstance(wf["result"], str) else render_value(wf["result"])
+    body = workflow_body(wf)
+    if body is not None:
         parts.append("## Result\n\n" + body)
     return "\n\n".join(parts) + "\n"
 
@@ -708,7 +752,8 @@ def render_workflow(s: Session, wf: dict) -> str:
 class Project:
     def __init__(self, folder: Path, home: Path):
         self.folder = folder
-        self.sessions = [Session(p, home) for p in sorted(folder.glob("*.jsonl"))]
+        sessions = [Session(p, home) for p in sorted(folder.glob("*.jsonl"))]
+        self.sessions = [s for s in sessions if s.items]  # skip sessions with nothing to read
         self.sessions.sort(key=lambda s: (s.start or dt.datetime.min.replace(tzinfo=dt.timezone.utc)), reverse=True)
         self.path = self._path()
         self.name = out_name(self.path, home) if self.path else folder.name.strip("-") or "unknown"
@@ -761,7 +806,7 @@ def render_index(projects: List[Project], stamp: str, has_global: bool = False) 
         out.append("Global instructions I gave Claude Code: %s\n" % md_link("_global/CLAUDE.md", "_global/CLAUDE.md"))
     for p in sorted(projects, key=lambda p: p.name.lower()):
         out.append("## %s\n" % p.name)
-        out.append("Path: `%s`" % (p.path or "?"))
+        out.append("Path: `%s`\n" % (p.path or "?"))
         links = []
         if p.claude_md:
             links.append(md_link("CLAUDE.md", "%s/CLAUDE.md" % p.name))
@@ -840,6 +885,10 @@ def rotate(dst: Path, new: Path, now: dt.datetime) -> Optional[Path]:
         built = dst / ".built-at"
         if built.is_file():
             stamp = built.read_text().strip() or None
+            try:
+                dt.datetime.strptime(stamp or "", TS_FMT)
+            except ValueError:
+                stamp = None
         if not stamp:
             # No build time (e.g. the old `cct` output): use the newest top-level mtime, so it
             # sorts before any later build. Never later than now.
@@ -847,15 +896,16 @@ def rotate(dst: Path, new: Path, now: dt.datetime) -> Optional[Path]:
             when = min(dt.datetime.fromtimestamp(newest), now.replace(tzinfo=None) - dt.timedelta(seconds=1))
             stamp = when.strftime(TS_FMT)
         old_dir = _unique(dst / ".old" / stamp)
-        old_dir.mkdir(parents=True)
     try:
+        if old_dir:
+            old_dir.mkdir(parents=True)
         for e in entries:
             shutil.move(str(e), str(old_dir / e.name))
         for e in sorted(new.iterdir()):
             shutil.move(str(e), str(dst / e.name))
         new.rmdir()
-    except OSError as exc:
-        print("cccp: moving files failed: %s" % exc, file=sys.stderr)
+    except BaseException as exc:
+        print("cccp: moving files failed: %r" % exc, file=sys.stderr)
         if old_dir:
             print("  previous output: %s" % old_dir, file=sys.stderr)
         print("  new output: %s (and %s)" % (new, dst), file=sys.stderr)
@@ -889,12 +939,14 @@ def cull(dst: Path, keep: int) -> List[Path]:
 
 
 def du(path: Path) -> str:
-    total = sum(f.stat().st_size for f in path.rglob("*") if f.is_file() and ".old" not in f.relative_to(path).parts)
-    for unit in ("B", "KB", "MB", "GB"):
-        if total < 1024 or unit == "GB":
-            return "%.0f %s" % (total, unit) if unit == "B" else "%.1f %s" % (total, unit)
-        total /= 1024.0
-    return ""
+    """Size of the current output (not .old/), e.g. '2.2 MB'."""
+    size = float(sum(f.stat().st_size for f in path.rglob("*")
+                     if f.is_file() and ".old" not in f.relative_to(path).parts))
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return "%.0f %s" % (size, unit) if unit == "B" else "%.1f %s" % (size, unit)
+        size /= 1024
+    return "%.1f GB" % size
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -913,7 +965,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not SRC.is_dir():
         print("cccp: no transcripts at %s" % SRC, file=sys.stderr)
         return 1
-    n_projects, n_files, old = build()
+    n_projects, n_files, old = build(src=SRC, dst=DST, home=HOME)
     print("%s: %d projects, %d files, %s" % (DST, n_projects, n_files, du(DST)))
     if old:
         print("previous output moved to %s" % old)

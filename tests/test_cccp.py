@@ -1,5 +1,7 @@
 """Tests for cccp. All transcript data here is made up."""
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -111,6 +113,36 @@ class TestMessages(unittest.TestCase):
         self.assertIn("> output: Reconnected.", out)
         self.assertNotIn("Me (", out.split("> output")[1])
 
+    def test_slash_command_in_system_record(self):
+        out = md([{"type": "system", "subtype": "local_command", "timestamp": TS,
+                   "content": "<command-name>/btw</command-name>\n<command-args>why is it slow?</command-args>"},
+                  {"type": "system", "subtype": "local_command", "timestamp": TS,
+                   "content": "<local-command-stdout>Because.</local-command-stdout>"}])
+        self.assertIn("## Me", out)
+        self.assertIn("/btw why is it slow?", out)
+        self.assertIn("> output: Because.", out)
+
+    def test_slash_command_with_human_origin(self):
+        out = md([human("<command-message>statusline</command-message>\n<command-name>/statusline</command-name>")])
+        self.assertIn("/statusline", out)
+
+    def test_first_prompt_skips_commands(self):
+        conv = cccp.Conversation([plain("<command-name>/clear</command-name>"), human("real question")])
+        conv.build()
+        self.assertEqual(conv.first_prompt, "real question")
+        self.assertEqual(conv.first_any, "/clear")
+
+    def test_headings_in_replies_are_demoted(self):
+        out = md([said("# Title\n## Part\n```\n## not a heading\n```\n#### small")])
+        self.assertIn("#### Title\n#### Part", out)
+        self.assertIn("```\n## not a heading\n```", out)
+        self.assertEqual([l for l in out.splitlines() if l.startswith("## ")], ["## Claude", "## not a heading"])
+
+    def test_pasted_image_not_marked_twice(self):
+        rec = human("")
+        rec["message"]["content"] = [{"type": "text", "text": "[Image #1] look"}, {"type": "image", "source": {}}]
+        self.assertNotIn("[image]", md([rec]))
+
     def test_image_placeholder(self):
         rec = human("")
         rec["message"]["content"] = [{"type": "image", "source": {}}, {"type": "text", "text": "see this"}]
@@ -191,6 +223,19 @@ class TestReports(unittest.TestCase):
                 "from": "a2", "handbackReportText": "the gaps"})])
         self.assertIn("### Report: Gaps\n\nthe gaps", out)
         self.assertNotIn("preamble", out)
+
+    def test_foreground_report_also_queued_as_peer_shown_once(self):
+        out = md([call("Agent", "t1", description="Fetch", prompt="go"),
+                  result("t1", "delivered", tur={"agentId": "a1", "description": "Fetch",
+                                                 "handbackReport": {"text": "the page", "toolUseId": "x"}}),
+                  queued("peer", "", **{"from": "a1", "handbackReportText": "the page"})])
+        self.assertEqual(out.count("### Report: Fetch"), 1)
+
+    def test_unmatched_report_label_from_agent_meta_or_summary(self):
+        out = md([notification("zz9", "hello")], agent_desc={"zz9": "Side review"})
+        self.assertIn("### Report: Side review", out)
+        out = md([notification("zz8", "hi", summary='Agent "Quick look" finished')])
+        self.assertIn("### Report: Quick look", out)
 
     def test_continued_agent_reports_twice(self):
         out = md(self.launch("a3", "Twice", "t3") + [peer("a3", report="first"), peer("a3", report="second")])
@@ -292,6 +337,18 @@ class BuildCase(unittest.TestCase):
 
 
 class TestBuild(BuildCase):
+    def test_empty_session_skipped(self):
+        proj = self.src / cccp.slugify(str(self.home / "code" / "shop"))
+        write_jsonl(proj / "empty.jsonl", [{"type": "permission-mode", "permissionMode": "default"}])
+        self.run_build(0)
+        self.assertFalse(any("(empty)" in p.name for p in (self.dst / "code-shop").glob("*.md")))
+
+    def test_projects_with_same_name_kept_apart(self):
+        other = self.src / "-other-folder-name"
+        write_jsonl(other / "o1.jsonl", [human("hey", cwd=str(self.home / "code" / "shop"))])
+        self.run_build(0)
+        self.assertEqual(len(list(self.dst.glob("code-shop*"))), 2)
+
     def test_layout_titles_agents_index(self):
         self.run_build(0)
         shop = self.dst / "code-shop"
@@ -320,6 +377,7 @@ class TestBuild(BuildCase):
         olds = sorted(p.name for p in (self.dst / ".old").iterdir())
         self.assertEqual(olds, ["2026-12-02T08-00-00", "2026-12-03T09-00-00"])
         self.assertTrue((self.dst / ".old" / "2026-12-02T08-00-00" / "recipe-vault" / "x.md").exists())
+        self.assertTrue((self.dst / ".old" / "2026-12-03T09-00-00" / "INDEX.md").exists())
         self.assertEqual((self.dst / ".built-at").read_text().strip(), "2026-12-03T09-05-00")
 
         gone = cccp.cull(self.dst, 1)
@@ -327,6 +385,37 @@ class TestBuild(BuildCase):
         self.assertEqual([p.name for p in (self.dst / ".old").iterdir()], ["2026-12-03T09-00-00"])
         with self.assertRaises(ValueError):
             cccp.cull(self.dst, -1)
+        self.assertEqual(cccp.cull(self.dst, 5), [])
+        self.assertEqual(len(cccp.cull(self.dst, 0)), 1)
+        self.assertEqual(list((self.dst / ".old").iterdir()), [])
+
+    def test_bad_built_at_falls_back_to_mtime(self):
+        self.run_build(0)
+        (self.dst / ".built-at").write_text("../../escape")
+        self.run_build(5)
+        self.assertEqual([p.parent for p in (self.dst / ".old").iterdir()], [self.dst / ".old"])
+        self.assertFalse((self.tmp / "escape").exists())
+
+    def test_interrupted_move_says_where_files_are(self):
+        self.run_build(0)
+        real_move, calls = shutil.move, []
+
+        def flaky(a, b):
+            calls.append(a)
+            if len(calls) == 3:
+                raise OSError("disk hiccup")
+            return real_move(a, b)
+        err = io.StringIO()
+        cccp.shutil.move = flaky
+        try:
+            with contextlib.redirect_stderr(err), self.assertRaises(OSError):
+                self.run_build(5)
+        finally:
+            cccp.shutil.move = real_move
+        self.assertIn("previous output:", err.getvalue())
+        self.assertIn("new output:", err.getvalue())
+        # every file is still somewhere: in .old, the new tree, or the output
+        self.assertTrue(list(self.dst.rglob("INDEX.md")))
 
     def test_failed_build_leaves_output_untouched(self):
         self.run_build(0)
@@ -341,6 +430,41 @@ class TestBuild(BuildCase):
         self.assertEqual((self.dst / "INDEX.md").read_text(), before)
         self.assertEqual(list(self.dst.glob(".building-*")), [])
         self.assertFalse((self.dst / ".old").exists())
+
+
+class TestMain(BuildCase):
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        old = cccp.SRC, cccp.DST, cccp.HOME
+        cccp.SRC, cccp.DST, cccp.HOME = self.src, self.dst, self.home
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = cccp.main(list(argv))
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            cccp.SRC, cccp.DST, cccp.HOME = old
+        return code, out.getvalue(), err.getvalue()
+
+    def test_build_and_cull(self):
+        code, out, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("2 projects", out)
+        code, out, _ = self.run_main("--cull", "0")
+        self.assertEqual(code, 0)
+        self.assertIn("0 old build(s) deleted", out)
+
+    def test_negative_cull_is_an_error(self):
+        code, _, err = self.run_main("--cull", "-1")
+        self.assertEqual(code, 2)
+        self.assertIn("0 or more", err)
+
+    def test_missing_source(self):
+        shutil.rmtree(self.src)
+        code, _, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("no transcripts", err)
 
 
 if __name__ == "__main__":
