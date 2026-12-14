@@ -369,6 +369,38 @@ class TestBuild(BuildCase):
         self.assertEqual((self.dst / "work-shop" / "CLAUDE.md").read_text(), "repo rules")
         self.assertEqual(len(list((self.dst / "work-shop").glob("*.md"))), 3)
 
+    def test_matching_cwd_beats_claude_json_key(self):
+        shop = str(self.home / "code" / "shop")
+        other = self.home / "code-shop"  # same slug as code/shop, an existing folder
+        other.mkdir()
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(other): {}}}))
+        self.run_build(0)
+        self.assertTrue((self.dst / "code-shop").is_dir())
+        p = [x for x in cccp.discover_projects(self.src, self.home) if x.folder.name == cccp.slugify(shop)][0]
+        self.assertEqual(p.path, shop)
+
+    def test_shared_slug_prefers_existing_key(self):
+        new = self.home / "work" / "shop"
+        new.mkdir(parents=True)
+        folder = self.src / cccp.slugify(str(self.home / "code" / "shop"))
+        folder.rename(self.src / cccp.slugify(str(new)))
+        stale = str(self.home / "work-shop")  # same slug, gone, listed last
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(new): {}, stale: {}}}))
+        p = [x for x in cccp.discover_projects(self.src, self.home) if x.folder.name == cccp.slugify(str(new))][0]
+        self.assertEqual(p.path, str(new))
+
+    def test_malformed_claude_json_is_ignored(self):
+        for text in ('{"projects": 5}', "[1]", "{broken"):
+            (self.home / ".claude.json").write_text(text)
+            self.assertEqual(cccp.known_project_paths(self.home), {})
+
+    def test_slugify_matches_claude_code(self):
+        self.assertEqual(cccp.slugify("/a/\U0001F4C1x"), "-a---x")
+        path = "/private/tmp/claude-501/s/069616968045/scratchpad/slugtest/" + "/".join(
+            "segment-%02d-abcdefghij" % i for i in range(10))
+        self.assertTrue(cccp.slugify(path).endswith("-segment-0-6oyyzk"))
+        self.assertEqual(len(cccp.slugify(path)), 207)
+
     def test_layout_titles_agents_index(self):
         self.run_build(0)
         shop = self.dst / "code-shop"
