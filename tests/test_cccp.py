@@ -384,8 +384,8 @@ class TestBuild(BuildCase):
         new.mkdir(parents=True)
         folder = self.src / cccp.slugify(str(self.home / "code" / "shop"))
         folder.rename(self.src / cccp.slugify(str(new)))
-        stale = str(self.home / "work-shop")  # same slug, gone, listed last
-        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(new): {}, stale: {}}}))
+        stale = str(self.home / "work-shop")  # same slug, gone, listed first so order alone can't pass
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {stale: {}, str(new): {}}}))
         p = [x for x in cccp.discover_projects(self.src, self.home) if x.folder.name == cccp.slugify(str(new))][0]
         self.assertEqual(p.path, str(new))
 
