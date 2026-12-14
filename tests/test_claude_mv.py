@@ -797,7 +797,9 @@ class TestRound5(FakeHome):
         self.assertIn("~/Documents/x/my-app shares session folder", out)
         code, out = self.run_cmv(self.docs / "x" / "my-app", self.docs / "repos")
         self.assertEqual(code, 0, out)
-        self.assertIn("~/Documents/x/my-app's settings move, but session folder", out)
+        self.assertIn("~/Documents/x/my-app's settings or history move, but session folder", out)
+        code, out = self.run_cmv(self.docs / "x" / "my.app", self.docs / "x" / "my-app", self.docs / "repos")
+        self.assertNotIn("shares session folder", out)  # both move: the same-slug pair stays together
 
     def test_stuck_undo_is_recorded_in_the_backup(self):
         self.repo("shop")
@@ -808,7 +810,25 @@ class TestRound5(FakeHome):
         self.assertIn("could NOT be undone", out)
         (backup,) = list(self.env.backups.iterdir())
         self.assertIn("rename a b (busy)", (backup / "UNDO-FAILED.txt").read_text())
+        self.assertIn("also in UNDO-FAILED.txt", out)
         self.assertFalse((backup / "moves.json").exists())
+        self.assertEqual(cmv.past_moves(self.env), [])
+
+    def test_stuck_undo_on_a_full_disk_still_hides_the_record(self):
+        self.repo("shop")
+        real_write = Path.write_text
+
+        def no_space(path, *a, **k):
+            if path.name == "UNDO-FAILED.txt":
+                raise OSError(28, "No space left on device")
+            return real_write(path, *a, **k)
+
+        with mock.patch.object(cmv, "write_atomic", side_effect=OSError(28, "No space left on device")), \
+             mock.patch.object(cmv.Journal, "undo", return_value=["rename a b (busy)"]), \
+             mock.patch.object(Path, "write_text", no_space):
+            code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
+        self.assertIn("moves.undo-failed.json", out)
+        self.assertNotIn("UNDO-FAILED.txt", out)
         self.assertEqual(cmv.past_moves(self.env), [])
 
     def test_backup_that_cannot_be_removed_says_so(self):
@@ -855,6 +875,16 @@ class TestRealProcess(FakeHome):
         self.assertNotIn("Traceback", p.stderr)
         self.assertEqual(self.folders(), [self.slug("repos/shop")])
 
+    def test_broken_stderr_keeps_exit_code(self):
+        self.repo("shop")
+        (self.docs / "repos" / "shop").mkdir(parents=True)  # refused, so stderr is written
+        r, w = os.pipe()
+        os.close(r)
+        p = subprocess.run(self.cmd(self.docs / "shop", self.docs / "repos"), stdout=subprocess.DEVNULL,
+                           stderr=w, env=self.env_vars())
+        os.close(w)
+        self.assertEqual(p.returncode, 1)
+
     def test_closed_stdout_descriptor(self):
         self.repo("shop")
         args = " ".join(shlex.quote(a) for a in self.cmd(self.docs / "shop", self.docs / "repos"))
@@ -873,7 +903,8 @@ class TestRealProcess(FakeHome):
         script = "for d in %s %s; do %s; done; echo LOOP CONTINUED" % (
             shlex.quote(str(self.docs / "a")), shlex.quote(str(self.docs / "b")), one)
         p = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           env=self.env_vars(), start_new_session=True)  # its own group, away from the tests
+                           env=self.env_vars(), start_new_session=True,  # its own group, away from the tests
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as at a terminal
         self.assertNotIn("LOOP CONTINUED", p.stdout)
         self.assertEqual(p.returncode, -signal.SIGINT, p.stderr)  # the shell itself stopped by Ctrl-C
         self.assertIn("it was completed first", p.stderr)

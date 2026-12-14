@@ -72,6 +72,8 @@ The backup's `moves.json` lists each folder, session folder, settings key and `g
 
 After undoing by hand, delete that backup's `moves.json`: later runs read it as a move that happened.
 
+If a run stopped and could not undo everything, it says what is left, and its backup is kept with the record renamed to `moves.undo-failed.json` (so later runs ignore it) and the list in `UNDO-FAILED.txt`. Finish those changes by hand using the steps above.
+
 Running `claude-mv --apply` the other way also works when no session folder was merged. Later runs read earlier backups' `moves.json`, so a folder can be moved again and its session folders are still found.
 
 Backups hold full copies of the session folders. Delete them from `~/.claude/backups/claude-mv/` once you're happy with the move. Keep `moves.json` (or the whole backup folder) if you might move the same folders again.

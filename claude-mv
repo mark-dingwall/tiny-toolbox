@@ -433,7 +433,9 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
                 # Another live folder may have settings or history that share this session folder's name,
                 # and so its memory: it loses that once the folder moves.
                 sharing = [p for p in list(keys) + list(history)
-                           if slugify(p) == d.name and not is_within(p, m.src) and os.path.isdir(p)]
+                           if slugify(p) == d.name and not is_within(p, m.src) and os.path.isdir(p)
+                           and not any(is_within(p, o.src) and slugify(rebase(p, o.src, o.dst)) == new.name
+                                       for o in plan.moves)]
                 if sharing:
                     plan.notes.append("%s shares session folder %s by name; it moves with %s, so %s no longer sees "
                                       "its memory" % (tilde(sharing[0], env.home), d.name, tilde(m.src, env.home),
@@ -449,7 +451,7 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
             for m in plan.moves:  # a moved path whose session folder stays, because it holds another path's sessions
                 mine = [k for k in list(keys) + list(history) if slugify(k) == d.name and is_within(k, m.src)]
                 if mine and paths:
-                    plan.notes.append("%s's settings move, but session folder %s holds the sessions of %s and stays, "
+                    plan.notes.append("%s's settings or history move, but session folder %s holds the sessions of %s and stays, "
                                       "with any memory in it" % (tilde(mine[0], env.home), d.name,
                                                                  tilde(paths[0], env.home)))
 
@@ -847,7 +849,7 @@ def apply(plan: Plan, signals: Signals) -> None:
         code = getattr(e, "code", 130 if isinstance(e, KeyboardInterrupt) else 1)
         stuck = j.undo()
         if stuck:
-            raise Failed("stopped (%s). These changes could NOT be undone (also listed in the backup's UNDO-FAILED.txt):\n  %s"
+            raise Failed("stopped (%s). These changes could NOT be undone:\n  %s"
                          % (why, "\n  ".join(stuck)), code, stuck=stuck)
         raise Failed("stopped (%s), and every change was undone" % why, code, undone=True)
 
@@ -960,7 +962,7 @@ def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
                 if e.undone:  # nothing changed, so the backup records a move that never happened
                     msg += "; " + remove_backup(saved, env.home)
                 elif e.stuck:  # half undone: keep the backup, but not as a record of a completed move
-                    keep_failed_backup(saved, e.stuck)
+                    msg += "\n" + keep_failed_backup(saved, e.stuck, env.home)
                 return fail(msg, signalled(e.code))
             committed = True  # from here on the move is complete, whatever arrives
             try:
@@ -992,13 +994,21 @@ def remove_backup(saved: Path, home: Path) -> str:
     return "its backup could not be fully removed: delete %s by hand" % tilde(saved, home)
 
 
-def keep_failed_backup(saved: Path, stuck: List[str]) -> None:
-    """Record what could not be undone in the backup, and stop later runs reading its moves.json."""
+def keep_failed_backup(saved: Path, stuck: List[str], home: Path) -> str:
+    """Stop later runs reading the backup's moves.json as a completed move, and record what is stuck.
+
+    The rename comes first: it needs no free space, and a full disk is the likeliest reason to be here.
+    """
+    try:
+        os.rename(saved / "moves.json", saved / "moves.undo-failed.json")
+        kept = "The backup is kept at %s, its record renamed to moves.undo-failed.json" % tilde(saved, home)
+    except OSError:
+        kept = "The backup is kept at %s" % tilde(saved, home)
     try:
         (saved / "UNDO-FAILED.txt").write_text("These changes could NOT be undone:\n" + "\n".join(stuck) + "\n")
-        os.rename(saved / "moves.json", saved / "moves.undo-failed.json")
+        return kept + "; the list above is also in UNDO-FAILED.txt there."
     except OSError:
-        pass
+        return kept + "."
 
 
 def run() -> None:
@@ -1006,11 +1016,12 @@ def run() -> None:
     shell script or loop that ran claude-mv stops too (bash only stops if its child died by Ctrl-C)."""
     ignored = {sig for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(sig) is signal.SIG_IGN}
     code = main()
-    try:
-        if sys.stdout is not None:
-            sys.stdout.flush()
-    except OSError:  # a closed pipe: don't let the exit flush turn into a traceback
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except OSError:  # a closed pipe: don't let the exit flush turn into a traceback or status 120
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
     sig = code - 128
     if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) and sig not in ignored:
         signal.signal(sig, signal.SIG_DFL)
