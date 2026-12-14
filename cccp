@@ -775,8 +775,9 @@ def render_workflow(s: Session, wf: dict) -> str:
 # --- projects and the index --------------------------------------------------
 
 class Project:
-    def __init__(self, folder: Path, home: Path):
+    def __init__(self, folder: Path, home: Path, known_paths: Optional[Dict[str, str]] = None):
         self.folder = folder
+        self.known_paths = known_paths or {}
         sessions = [Session(p, home) for p in sorted(folder.glob("*.jsonl"))]
         self.sessions = [s for s in sessions if s.items]  # skip sessions with nothing to read
         self.sessions.sort(key=lambda s: (s.start or dt.datetime.min.replace(tzinfo=dt.timezone.utc)), reverse=True)
@@ -787,20 +788,34 @@ class Project:
         self.claude_md = claude_md if claude_md and claude_md.is_file() else None
 
     def _path(self) -> str:
-        """The cwd whose slug equals the folder name; else the first session's first cwd."""
+        """The cwd whose slug equals the folder name; else the ~/.claude.json project whose slug does
+        (sessions keep their old cwd when a folder moves); else the first session's first cwd."""
         oldest_first = sorted(self.sessions, key=lambda s: s.start or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
         for s in oldest_first:
             for c in s.cwds:
                 if slugify(c) == self.folder.name:
                     return c
+        if self.folder.name in self.known_paths:
+            return self.known_paths[self.folder.name]
         for s in oldest_first:
             if s.cwds:
                 return s.cwds[0]
         return ""
 
 
+def known_project_paths(home: Path) -> Dict[str, str]:
+    """Slug -> path for every project Claude Code has settings for in ~/.claude.json."""
+    try:
+        with open(home / ".claude.json", encoding="utf-8") as f:
+            projects = json.load(f).get("projects") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {slugify(k): k for k in projects if isinstance(k, str)}
+
+
 def discover_projects(src: Path, home: Path) -> List[Project]:
-    projects = [Project(d, home) for d in sorted(src.iterdir()) if d.is_dir()] if src.is_dir() else []
+    known = known_project_paths(home)
+    projects = [Project(d, home, known) for d in sorted(src.iterdir()) if d.is_dir()] if src.is_dir() else []
     return [p for p in projects if p.sessions or p.memory]
 
 

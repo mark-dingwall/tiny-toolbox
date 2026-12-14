@@ -356,6 +356,19 @@ class TestBuild(BuildCase):
         self.run_build(0)
         self.assertEqual(len(list(self.dst.glob("code-shop*"))), 2)
 
+    def test_moved_folder_named_from_claude_json(self):
+        # after claude-mv: the session folder carries the new slug, its sessions still the old cwd
+        new = str(self.home / "work" / "shop")
+        old_folder = self.src / cccp.slugify(str(self.home / "code" / "shop"))
+        old_folder.rename(self.src / cccp.slugify(new))
+        Path(new).mkdir(parents=True)
+        (Path(new) / "CLAUDE.md").write_text("repo rules")
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {new: {}}}))
+        self.run_build(0)
+        self.assertFalse((self.dst / "code-shop").exists())
+        self.assertEqual((self.dst / "work-shop" / "CLAUDE.md").read_text(), "repo rules")
+        self.assertEqual(len(list((self.dst / "work-shop").glob("*.md"))), 3)
+
     def test_layout_titles_agents_index(self):
         self.run_build(0)
         shop = self.dst / "code-shop"
