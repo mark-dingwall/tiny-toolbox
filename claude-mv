@@ -33,10 +33,15 @@ def slugify(path: str) -> str:
     '--'. A slug over 200 characters is cut to 200 and given '-' plus a hash of the path (checked against
     Claude Code 2.1.346).
     """
-    slug = re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
+    slug = raw_slug(path)
     if len(slug) <= SLUG_MAX:
         return slug
     return slug[:SLUG_MAX] + "-" + base36(abs(js_string_hash(path)))
+
+
+def raw_slug(path: str) -> str:
+    """The slug before Claude Code's length cut."""
+    return re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
 
 
 def js_string_hash(text: str) -> int:
@@ -86,9 +91,10 @@ class Env:
 class Failed(Exception):
     """A problem worth one line to the user, not a traceback."""
 
-    def __init__(self, msg: str, code: int = 1):
+    def __init__(self, msg: str, code: int = 1, undone: bool = False):
         super().__init__(msg)
         self.code = code
+        self.undone = undone  # a failed apply whose every change was undone
 
 
 # --- paths as Claude Code sees them -------------------------------------------
@@ -170,18 +176,23 @@ def folder_paths(folder: Path, config_keys: List[str], history_projects: List[st
     """The real paths a session folder belongs to: usually one, none if nothing says.
 
     Slugs are lossy ('app/api' and 'app-api' share one), so a path counts only if its slug is exactly
-    the folder's name, never guessed from the name itself. Candidates come from every source: recorded
-    cwds, ~/.claude.json keys, prompt history projects, and recorded cwds carried through earlier
-    claude-mv moves (sessions keep the cwd they started in). If any candidate still exists on disk, the
-    ones that don't are dropped: they are left over from a move or a deleted project.
+    the folder's name, never guessed from the name itself. The sessions' own recorded cwds (also as
+    carried through earlier claude-mv moves) say whose sessions the folder holds. ~/.claude.json keys
+    and prompt history projects only stand in when none of those paths exists any more, as after a
+    move: a key alone is no sign that a folder holds that path's sessions. Paths that exist win over
+    ones that don't, which are left over from a move or a deleted project.
     """
+    def matching(paths) -> List[str]:
+        return list(dict.fromkeys(p for p in paths if slugify(p) == folder.name))
+
     cwds = jsonl_cwds(folder)
-    found: Dict[str, None] = {}
-    for p in list(cwds) + list(config_keys) + list(history_projects) + [follow(c, past_moves) for c in cwds]:
-        if slugify(p) == folder.name:
-            found.setdefault(p, None)
-    existing = [p for p in found if os.path.isdir(p)]
-    return existing or list(found)
+    recorded = matching(list(cwds) + [follow(c, past_moves) for c in cwds])
+    others = matching(list(config_keys) + list(history_projects))
+    for tier in (recorded, others):
+        live = [p for p in tier if os.path.isdir(p)]
+        if live:
+            return live
+    return recorded or others
 
 
 def follow(path: str, past_moves: List[Tuple[str, str]]) -> str:
@@ -193,23 +204,32 @@ def follow(path: str, past_moves: List[Tuple[str, str]]) -> str:
 
 
 def past_moves(env: Env) -> List[Tuple[str, str]]:
-    """(from, to) of every folder moved by earlier runs, from the backups' moves.json, oldest first."""
-    out = []
+    """(from, to) of every folder moved by earlier runs, from the backups' moves.json, oldest first.
+
+    A run that was undone removes its backup, and a .partial backup never ran, so neither counts.
+    Runs are ordered by the UTC time they recorded (folder names are local time).
+    """
+    runs = []
     if not env.backups.is_dir():
-        return out
-    for d in sorted(env.backups.iterdir()):
+        return []
+    for d in env.backups.iterdir():
+        if d.name.endswith(".partial"):
+            continue
         try:
             data = json.loads((d / "moves.json").read_text(encoding="utf-8"))
             moves = data["moves"] if isinstance(data, dict) else data
-            out += [(m["from"], m["to"]) for m in moves if isinstance(m.get("from"), str) and isinstance(m.get("to"), str)]
+            when = data.get("at", "") if isinstance(data, dict) else ""
+            pairs = [(m["from"], m["to"]) for m in moves
+                     if isinstance(m.get("from"), str) and isinstance(m.get("to"), str)]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
-    return out
+        runs.append((str(when), d.name, pairs))
+    return [pair for _, _, pairs in sorted(runs) for pair in pairs]
 
 
 def slug_prefix(path: str) -> str:
     """What the slug of anything inside path starts with (long slugs end in a hash, so cut before it)."""
-    raw = re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
+    raw = raw_slug(path)
     return raw + "-" if len(raw) < SLUG_MAX else raw[:SLUG_MAX]
 
 
@@ -341,7 +361,7 @@ def make_plan(env: Env, srcs: List[str], dest_dir: str) -> Plan:
             m.problems.append("%s doesn't exist" % s)
         elif not os.path.isdir(src):
             m.problems.append("%s is not a folder" % s)
-        if fold(os.path.dirname(src)) == fold(dest):
+        if os.path.dirname(src) == dest:  # both are spelled as on disk already
             m.problems.append("%s is already in %s" % (s, dest_dir))
         elif os.path.lexists(m.dst):
             m.problems.append("%s already exists" % m.dst)
@@ -413,7 +433,7 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
                 if others:
                     plan.notes.append("%s also holds sessions of %s: they will share it, as Claude Code's naming forces"
                                       % (new.name, tilde(others[0], env.home)))
-        if not paths and any(d.name.startswith(slug_prefix(m.src)) for m in plan.moves):
+        if not paths and d not in claims and any(d.name.startswith(slug_prefix(m.src)) for m in plan.moves):
             plan.notes.append("%s has no recorded path, so it is left where it is" % d.name)
 
     moving = {old.name.casefold() for m in plan.moves for old, _ in m.folders}
@@ -436,16 +456,44 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
                     m.problems.append("%s already has %s" % (new.name, c))
 
 
-def worktree_checks(m: "Move", home: Path) -> List[str]:
-    """Git worktrees record each other's absolute paths, so moving one breaks the link. Point at the fix."""
+def git_repos(root: str, depth: int = 3) -> List[str]:
+    """Folders at or below root (up to depth levels) that hold a .git, not looking inside a repo."""
+    if os.path.lexists(os.path.join(root, ".git")):
+        return [root]
+    if depth == 0:
+        return []
     out = []
-    git = os.path.join(m.src, ".git")
-    if os.path.isfile(git):
-        out.append("%s is a git worktree: run `git worktree repair %s` in its main repository"
-                   % (tilde(m.src, home), tilde(m.dst, home)))
-    elif os.path.isdir(os.path.join(git, "worktrees")) and os.listdir(os.path.join(git, "worktrees")):
-        out.append("%s has git worktrees: run `git -C %s worktree repair`, plus `git worktree repair <path>` "
-                   "for any worktree that moved with it" % (tilde(m.src, home), tilde(m.dst, home)))
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return out
+    for e in entries:
+        if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name != "node_modules":
+            out += git_repos(e.path, depth - 1)
+    return out
+
+
+def worktree_checks(m: "Move", home: Path) -> List[str]:
+    """Git worktrees record each other's absolute paths, so moving one breaks the link. Point at the fix.
+
+    Looks at SRC and the repos a few levels below it.
+    """
+    out = []
+    for repo in git_repos(m.src):
+        new = rebase(repo, m.src, m.dst)
+        git = os.path.join(repo, ".git")
+        if os.path.isfile(git):
+            try:
+                with open(git, encoding="utf-8", errors="replace") as f:
+                    pointer = f.readline()
+            except OSError:
+                continue
+            if pointer.startswith("gitdir:") and "/worktrees/" in pointer:  # not a submodule
+                out.append("%s is a git worktree: run `git worktree repair %s` in its main repository"
+                           % (tilde(repo, home), tilde(new, home)))
+        elif os.path.isdir(os.path.join(git, "worktrees")) and os.listdir(os.path.join(git, "worktrees")):
+            out.append("%s has git worktrees: run `git -C %s worktree repair`, plus `git worktree repair <path>` "
+                       "for any worktree that moved with it" % (tilde(repo, home), tilde(new, home)))
     return out
 
 
@@ -707,7 +755,8 @@ def backup(plan: Plan, signals: Signals) -> Path:
                    "settings": [{"from": o, "to": n} for o, n in m.keys]} for m in plan.moves]
         extra = {"githubRepoPaths": [{"repo": r, "from": o, "to": n} for r, o, n in plan.repo_paths],
                  "history_entries": plan.history}
-        (part / "moves.json").write_text(json.dumps({"moves": record, **extra}, indent=2) + "\n")
+        at = dt.datetime.now(dt.timezone.utc).isoformat()
+        (part / "moves.json").write_text(json.dumps({"at": at, "moves": record, **extra}, indent=2) + "\n")
         signals.check()
         os.rename(part, dest)
     except BaseException:
@@ -783,7 +832,7 @@ def apply(plan: Plan, signals: Signals) -> None:
         if stuck:
             raise Failed("stopped (%s). These changes could NOT be undone; see the backup's moves.json:\n  %s"
                          % (why, "\n  ".join(stuck)), code)
-        raise Failed("stopped (%s), and every change was undone" % why, code)
+        raise Failed("stopped (%s), and every change was undone" % why, code, undone=True)
 
 
 # --- output --------------------------------------------------------------------
@@ -797,7 +846,7 @@ def tilde(path, home: Path) -> str:
     return s
 
 
-def describe(plan: Plan, applying: bool) -> str:
+def describe(plan: Plan) -> str:
     env, lines = plan.env, []
     will = "to update"
     for m in plan.moves:
@@ -831,58 +880,94 @@ def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
         ap.error("give at least one SRC and a DEST_DIR")
     env = Env(home or Path.home())
 
+    def say(msg: str, err: bool = False) -> None:
+        """Print, ignoring a closed pipe or terminal: the outcome on disk doesn't depend on it."""
+        try:
+            if err:
+                sys.stdout.flush()
+            print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+        except OSError:
+            pass
+
     def fail(msg: str, code: int = 1) -> int:
-        sys.stdout.flush()
-        print("claude-mv: " + msg, file=sys.stderr)
+        say("claude-mv: " + msg, err=True)
         return code
 
     try:
         plan = make_plan(env, a.paths[:-1], a.paths[-1])
+        say(describe(plan))
+        for n in plan.notes:
+            say("note: " + n)
+        for line in plan.leftovers:
+            say("check afterwards: " + line)
     except Failed as e:
         return fail(str(e), e.code)
     except OSError as e:
         return fail("%s (nothing was moved)" % e)
     except KeyboardInterrupt:
         return fail("interrupted (nothing was moved)", 130)
-    print(describe(plan, a.apply))
-    for n in plan.notes:
-        print("note: " + n)
-    for line in plan.leftovers:
-        print("check afterwards: " + line)
     if plan.problems:
         return fail("nothing changed: fix the problems above first")
     if not a.apply:
-        print("\nDry run: nothing changed. Run again with --apply to do it.")
+        say("\nDry run: nothing changed. Run again with --apply to do it.")
         return 0
 
+    committed = False
     try:
         with Signals() as signals:
+            def signalled(code: int) -> int:
+                return 128 + signals.received if signals.received else code
+
             try:
                 saved = backup(plan, signals)
             except Interrupted as e:
                 return fail("interrupted (%s) during the backup (nothing was moved)" % e, e.code)
             except OSError as e:
-                return fail("%s (nothing was moved)" % e)
-            print("\nBacked up to %s" % tilde(saved, env.home))
+                return fail("%s (nothing was moved)" % e, signalled(1))
+            say("\nBacked up to %s" % tilde(saved, env.home))
             try:
                 apply(plan, signals)
             except Failed as e:
-                return fail(str(e), e.code)
-            # Committed: from here on the move is complete, whatever arrives.
+                msg = str(e)
+                if signals.received and e.code == 1:  # a failure, with a signal on top
+                    msg += " (%s also arrived)" % signal.Signals(signals.received).name
+                if e.undone:  # nothing changed, so the backup records a move that never happened
+                    shutil.rmtree(saved, ignore_errors=True)
+                    msg += "; its backup was removed"
+                return fail(msg, signalled(e.code))
+            committed = True  # from here on the move is complete, whatever arrives
             try:
                 n = write_history(plan)
                 if n:
-                    print("Updated %d prompt history entries." % n)
+                    say("Updated %d prompt history entries." % n)
             except (OSError, ValueError) as e:
-                print("note: prompt history not updated (%s); everything else is done" % e)
-            print("Done.")
+                say("note: prompt history not updated (%s); everything else is done" % e)
+            say("Done.")
             if signals.received:
-                return fail("%s arrived after the move was complete; it was finished first"
+                return fail("%s arrived while the move was being finished; it was completed first"
                             % signal.Signals(signals.received).name, 128 + signals.received)
             return 0
-    except KeyboardInterrupt:  # before the signals were held back
+    except KeyboardInterrupt:  # outside the time signals are held back
+        if committed:
+            return fail("interrupted after the move was complete", 130)
         return fail("interrupted (nothing was moved)", 130)
 
 
+def run() -> None:
+    """Entry point. A held-back signal ends the process by that signal, once the work is safe, so a
+    shell script or loop that ran claude-mv stops too (bash only stops if its child died by Ctrl-C)."""
+    ignored = {sig for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(sig) is signal.SIG_IGN}
+    code = main()
+    try:
+        sys.stdout.flush()
+    except OSError:  # a closed pipe: don't let the exit flush turn into a traceback
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    sig = code - 128
+    if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) and sig not in ignored:
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    sys.exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    run()

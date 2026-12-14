@@ -1,5 +1,7 @@
 """Tests for claude-mv. Everything happens in a temporary fake home folder."""
 import contextlib
+import subprocess
+import sys
 import io
 import signal
 import unicodedata
@@ -634,6 +636,8 @@ class TestSignalEdges(FakeHome):
         with mock.patch.object(cmv.os, "rename", side_effect=rename_and_hangup):
             code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
         self.assertEqual(code, 0, out)
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
         self.assertEqual(self.folders(), [self.slug("repos/shop")])
 
     def test_signal_during_commit_finishes_and_says_so(self):
@@ -647,7 +651,7 @@ class TestSignalEdges(FakeHome):
         with mock.patch.object(cmv, "write_atomic", side_effect=write_and_interrupt):
             code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
         self.assertEqual(code, 128 + signal.SIGINT, out)
-        self.assertIn("after the move was complete", out)
+        self.assertIn("it was completed first", out)
         self.assertEqual(self.keys(), [str(self.docs / "repos" / "shop")])
 
     def test_sigterm_during_backup_leaves_no_partial(self):
@@ -677,6 +681,109 @@ class TestSignalEdges(FakeHome):
             code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
         self.assertEqual(code, 1, out)
         self.assertEqual(old.stat().st_mode & 0o777, 0o700)
+
+
+class TestRound4(FakeHome):
+    def test_settings_key_alone_is_not_sessions(self):
+        self.repo("x/my.app")
+        (self.docs / "x" / "my-app").mkdir()  # same slug, only a settings key left
+        self.config["projects"][str(self.docs / "x" / "my-app")] = {}
+        self.write_config()
+        code, out = self.run_cmv("--apply", self.docs / "x" / "my.app", self.docs / "repos")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders(), [self.slug("repos/my.app")])
+
+    def test_undone_run_leaves_no_record(self):
+        self.repo("shop")
+        self.repo("shop/web", sessions=("s2",), config=False)  # cwd only
+        with mock.patch.object(cmv, "write_atomic", side_effect=OSError(28, "No space left on device")):
+            code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
+        self.assertEqual(code, 1, out)
+        self.assertIn("its backup was removed", out)
+        self.assertEqual(list(self.env.backups.iterdir()), [])
+        self.assertEqual(self.run_cmv("--apply", self.docs / "shop", self.docs / "archive")[0], 0)
+        code, out = self.run_cmv("--apply", self.docs / "archive" / "shop", self.docs / "final")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders(), sorted([self.slug("final/shop"), self.slug("final/shop/web")]))
+
+    def test_past_moves_order_and_partial(self):
+        def record(name, at, frm, to):
+            d = self.env.backups / name
+            d.mkdir(parents=True)
+            (d / "moves.json").write_text(json.dumps({"at": at, "moves": [{"from": frm, "to": to}]}))
+        record("b", "2026-01-01T00:00:00+00:00", "/a", "/b")      # earlier, though named later
+        record("a", "2026-01-02T00:00:00+00:00", "/b", "/c")
+        record("z.partial", "2026-01-03T00:00:00+00:00", "/c", "/d")  # never ran
+        moves = cmv.past_moves(self.env)
+        self.assertEqual(moves, [("/a", "/b"), ("/b", "/c")])
+        self.assertEqual(cmv.follow("/a/x", moves), "/c/x")
+
+    def test_nested_worktree_flagged_submodule_not(self):
+        root = self.docs / "projects"
+        (root / "repo" / ".git" / "worktrees" / "wt").mkdir(parents=True)
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        code, out = self.run_cmv(root, self.docs / "archive")
+        self.assertIn("~/Documents/projects/repo has git worktrees", out)
+        self.assertNotIn("projects/sub", out)
+
+    def test_long_path_note_not_contradictory(self):
+        long = "x" * 210
+        (self.docs / long).mkdir(parents=True)
+        (self.env.projects / cmv.slugify(str(self.docs / long))).mkdir()  # nothing recorded
+        code, out = self.run_cmv(self.docs / long, self.docs / "repos")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("no recorded path", out)
+
+    def test_signal_on_top_of_a_failure(self):
+        self.repo("shop")
+
+        def fail_with_sigterm(path, data):
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise OSError(13, "Permission denied")
+
+        with mock.patch.object(cmv, "write_atomic", side_effect=fail_with_sigterm):
+            code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
+        self.assertEqual(code, 128 + signal.SIGTERM, out)
+        self.assertIn("SIGTERM also arrived", out)
+
+    def test_closed_stdout_is_not_a_traceback(self):
+        self.repo("shop")
+
+        class Closed(io.StringIO):
+            def write(self, s):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        with contextlib.redirect_stdout(Closed()), contextlib.redirect_stderr(io.StringIO()):
+            code = cmv.main(["--apply", str(self.docs / "shop"), str(self.docs / "repos")], home=self.home)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.folders(), [self.slug("repos/shop")])
+
+
+class TestExitBySignal(unittest.TestCase):
+    """A held-back signal must end the process by that signal, so an enclosing shell script stops."""
+
+    def child(self, code, ignore_sigint=False):
+        prog = ("from importlib.machinery import SourceFileLoader as L; m = L('m', %r).load_module(); "
+                "m.main = lambda: %d; m.run()" % (str(ROOT / "claude-mv"), code))
+        pre = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if ignore_sigint else None
+        return subprocess.run([sys.executable, "-c", prog], preexec_fn=pre).returncode
+
+    def test_dies_by_sigint(self):
+        self.assertEqual(self.child(130), -signal.SIGINT)
+
+    def test_dies_by_sigterm(self):
+        self.assertEqual(self.child(128 + signal.SIGTERM), -signal.SIGTERM)
+
+    def test_plain_exit_codes(self):
+        self.assertEqual(self.child(0), 0)
+        self.assertEqual(self.child(1), 1)
+
+    def test_ignored_sigint_just_exits(self):
+        self.assertEqual(self.child(130, ignore_sigint=True), 130)
 
 
 class TestRunningSessions(unittest.TestCase):

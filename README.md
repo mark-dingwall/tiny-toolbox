@@ -34,7 +34,7 @@ Quit any Claude Code session running inside a folder being moved: `claude-mv` re
 ## What it does
 
 1. Checks everything before changing anything. If any check fails, nothing changes. It refuses when:
-   - a SRC is missing, or is already in DEST_DIR
+   - a SRC is missing, is not a folder, or is already in DEST_DIR
    - the destination already exists, or two SRCs would land on the same name (ignoring case, as macOS does)
    - a SRC is inside another SRC
    - a path starts with a quoted `~`, which the shell didn't expand
@@ -49,11 +49,13 @@ Quit any Claude Code session running inside a folder being moved: `claude-mv` re
 4. Renames the session folder of the moved folder and of each subfolder that has sessions of its own. If a session folder with the new name already exists, the two are merged.
 5. Updates the moved paths in `~/.claude.json`: `projects` keys and `githubRepoPaths`.
 6. Updates the `project` of moved entries in `history.jsonl`, keeping lines that other sessions append meanwhile. This is best effort: if the file can't be read or written, you get a note and everything else stays done.
-7. Lists what will still point at the old path, for you to fix by hand: memory files, other parts of `~/.claude.json` (such as MCP server arguments), and git worktrees, which record absolute paths (`git worktree repair` fixes them). The dry run shows these too.
+7. Lists what will still point at the old path, for you to fix by hand: memory files, other parts of `~/.claude.json` (such as MCP server arguments), and git worktrees in SRC or a few levels below it, which record absolute paths (`git worktree repair` fixes them). The dry run shows these too.
 
 If anything in steps 3–5 fails, or you press Ctrl-C, close the terminal or kill the process, every change is undone in reverse. From the backup on, signals are held back until the step in progress finishes, so no step is cut in half and the undo itself can't be interrupted (`kill -9` can't be held back). Signals that were already ignored, as under `nohup`, stay ignored. Writing `~/.claude.json` is the commit point: once it is written, the move is complete, and a signal that arrives later is reported after the run finishes.
 
-Exit codes: 0 when done or for a clean dry run, 1 when something was refused or failed, and 128 + the signal number when interrupted (130 for Ctrl-C).
+If a run fails or is interrupted and everything was undone, its backup is removed too, since nothing changed.
+
+Exit codes: 0 when done or for a clean dry run, 1 when something was refused or failed, and 2 for a usage error. When interrupted, `claude-mv` finishes or undoes the step in progress, then ends by that same signal (status 128 + its number, 130 for Ctrl-C), so a shell script or loop that ran it stops too.
 
 Paths are matched the way Claude Code records them: symlinks resolved and spelled as on disk, in case and Unicode form. On macOS, `~/documents/App` therefore finds the data of `~/Documents/app`. On a case-sensitive disk only the exact name is used. A SRC that is itself a symlink moves as a link, like `mv`.
 
@@ -67,6 +69,8 @@ The backup's `moves.json` lists each folder, session folder, settings key and `g
 2. For each session folder: if `merged` is false, rename it back. If `merged` is true, delete the merged folder and copy both the old and the new folder back from the backup's `projects/`.
 3. Restore the `projects` keys and `githubRepoPaths` in `~/.claude.json` by hand, or copy the backup's `.claude.json` back with every Claude Code session quit. Copying it back also discards anything Claude saved since the move.
 4. Copy the backup's `history.jsonl` back the same way, or leave it: it holds your past prompts (up-arrow recall).
+
+After undoing by hand, delete that backup's `moves.json`: later runs read it as a move that happened.
 
 Running `claude-mv --apply` the other way also works when no session folder was merged. Later runs read earlier backups' `moves.json`, so a folder can be moved again and its session folders are still found.
 
