@@ -91,10 +91,11 @@ class Env:
 class Failed(Exception):
     """A problem worth one line to the user, not a traceback."""
 
-    def __init__(self, msg: str, code: int = 1, undone: bool = False):
+    def __init__(self, msg: str, code: int = 1, undone: bool = False, stuck: Optional[List[str]] = None):
         super().__init__(msg)
         self.code = code
         self.undone = undone  # a failed apply whose every change was undone
+        self.stuck = stuck or []  # a failed apply: the changes that could not be undone
 
 
 # --- paths as Claude Code sees them -------------------------------------------
@@ -428,6 +429,15 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
             new = env.projects / slugify(rebase(inside[0], m.src, m.dst))
             if new != d:  # slugs are lossy: the old and new path may share one, and then nothing moves
                 m.folders.append((d, new))
+            if new != d:
+                # Another live folder may have settings or history that share this session folder's name,
+                # and so its memory: it loses that once the folder moves.
+                sharing = [p for p in list(keys) + list(history)
+                           if slugify(p) == d.name and not is_within(p, m.src) and os.path.isdir(p)]
+                if sharing:
+                    plan.notes.append("%s shares session folder %s by name; it moves with %s, so %s no longer sees "
+                                      "its memory" % (tilde(sharing[0], env.home), d.name, tilde(m.src, env.home),
+                                                      tilde(sharing[0], env.home)))
             if new.exists() and new != d:
                 others = [p for p in folder_paths(new, keys, history, past) if not is_within(p, m.dst)]
                 if others:
@@ -435,6 +445,13 @@ def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past
                                       % (new.name, tilde(others[0], env.home)))
         if not paths and d not in claims and any(d.name.startswith(slug_prefix(m.src)) for m in plan.moves):
             plan.notes.append("%s has no recorded path, so it is left where it is" % d.name)
+        if d not in claims:
+            for m in plan.moves:  # a moved path whose session folder stays, because it holds another path's sessions
+                mine = [k for k in list(keys) + list(history) if slugify(k) == d.name and is_within(k, m.src)]
+                if mine and paths:
+                    plan.notes.append("%s's settings move, but session folder %s holds the sessions of %s and stays, "
+                                      "with any memory in it" % (tilde(mine[0], env.home), d.name,
+                                                                 tilde(paths[0], env.home)))
 
     moving = {old.name.casefold() for m in plan.moves for old, _ in m.folders}
     targets: Dict[str, Path] = {}  # by folded name: ~/.claude may be on a case-insensitive disk
@@ -830,8 +847,8 @@ def apply(plan: Plan, signals: Signals) -> None:
         code = getattr(e, "code", 130 if isinstance(e, KeyboardInterrupt) else 1)
         stuck = j.undo()
         if stuck:
-            raise Failed("stopped (%s). These changes could NOT be undone; see the backup's moves.json:\n  %s"
-                         % (why, "\n  ".join(stuck)), code)
+            raise Failed("stopped (%s). These changes could NOT be undone (also listed in the backup's UNDO-FAILED.txt):\n  %s"
+                         % (why, "\n  ".join(stuck)), code, stuck=stuck)
         raise Failed("stopped (%s), and every change was undone" % why, code, undone=True)
 
 
@@ -881,11 +898,20 @@ def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
     env = Env(home or Path.home())
 
     def say(msg: str, err: bool = False) -> None:
-        """Print, ignoring a closed pipe or terminal: the outcome on disk doesn't depend on it."""
+        """Print, ignoring a closed pipe or terminal: the outcome on disk doesn't depend on it.
+
+        A broken stdout must not silence stderr, so each stream is tried on its own.
+        """
+        out = sys.stderr if err else sys.stdout
+        if err and sys.stdout is not None:
+            try:
+                sys.stdout.flush()  # keep stdout's lines before this one
+            except OSError:
+                pass
+        if out is None:  # the descriptor was closed (>&-)
+            return
         try:
-            if err:
-                sys.stdout.flush()
-            print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+            print(msg, file=out, flush=True)
         except OSError:
             pass
 
@@ -932,8 +958,9 @@ def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
                 if signals.received and e.code == 1:  # a failure, with a signal on top
                     msg += " (%s also arrived)" % signal.Signals(signals.received).name
                 if e.undone:  # nothing changed, so the backup records a move that never happened
-                    shutil.rmtree(saved, ignore_errors=True)
-                    msg += "; its backup was removed"
+                    msg += "; " + remove_backup(saved, env.home)
+                elif e.stuck:  # half undone: keep the backup, but not as a record of a completed move
+                    keep_failed_backup(saved, e.stuck)
                 return fail(msg, signalled(e.code))
             committed = True  # from here on the move is complete, whatever arrives
             try:
@@ -953,13 +980,35 @@ def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
         return fail("interrupted (nothing was moved)", 130)
 
 
+def remove_backup(saved: Path, home: Path) -> str:
+    """Remove an undone run's backup; its moves.json first, so later runs never read it as a move."""
+    try:
+        (saved / "moves.json").unlink()
+    except OSError:
+        pass
+    shutil.rmtree(saved, ignore_errors=True)
+    if not saved.exists():
+        return "its backup was removed"
+    return "its backup could not be fully removed: delete %s by hand" % tilde(saved, home)
+
+
+def keep_failed_backup(saved: Path, stuck: List[str]) -> None:
+    """Record what could not be undone in the backup, and stop later runs reading its moves.json."""
+    try:
+        (saved / "UNDO-FAILED.txt").write_text("These changes could NOT be undone:\n" + "\n".join(stuck) + "\n")
+        os.rename(saved / "moves.json", saved / "moves.undo-failed.json")
+    except OSError:
+        pass
+
+
 def run() -> None:
     """Entry point. A held-back signal ends the process by that signal, once the work is safe, so a
     shell script or loop that ran claude-mv stops too (bash only stops if its child died by Ctrl-C)."""
     ignored = {sig for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(sig) is signal.SIG_IGN}
     code = main()
     try:
-        sys.stdout.flush()
+        if sys.stdout is not None:
+            sys.stdout.flush()
     except OSError:  # a closed pipe: don't let the exit flush turn into a traceback
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     sig = code - 128

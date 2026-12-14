@@ -1,5 +1,6 @@
 """Tests for claude-mv. Everything happens in a temporary fake home folder."""
 import contextlib
+import shlex
 import subprocess
 import sys
 import io
@@ -784,6 +785,100 @@ class TestExitBySignal(unittest.TestCase):
 
     def test_ignored_sigint_just_exits(self):
         self.assertEqual(self.child(130, ignore_sigint=True), 130)
+
+
+class TestRound5(FakeHome):
+    def test_shared_session_folder_notes(self):
+        self.repo("x/my.app", memory="m")
+        (self.docs / "x" / "my-app").mkdir()
+        self.config["projects"][str(self.docs / "x" / "my-app")] = {}
+        self.write_config()
+        code, out = self.run_cmv(self.docs / "x" / "my.app", self.docs / "repos")
+        self.assertIn("~/Documents/x/my-app shares session folder", out)
+        code, out = self.run_cmv(self.docs / "x" / "my-app", self.docs / "repos")
+        self.assertEqual(code, 0, out)
+        self.assertIn("~/Documents/x/my-app's settings move, but session folder", out)
+
+    def test_stuck_undo_is_recorded_in_the_backup(self):
+        self.repo("shop")
+        with mock.patch.object(cmv, "write_atomic", side_effect=OSError(28, "No space left on device")), \
+             mock.patch.object(cmv.Journal, "undo", return_value=["rename a b (busy)"]):
+            code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
+        self.assertEqual(code, 1, out)
+        self.assertIn("could NOT be undone", out)
+        (backup,) = list(self.env.backups.iterdir())
+        self.assertIn("rename a b (busy)", (backup / "UNDO-FAILED.txt").read_text())
+        self.assertFalse((backup / "moves.json").exists())
+        self.assertEqual(cmv.past_moves(self.env), [])
+
+    def test_backup_that_cannot_be_removed_says_so(self):
+        self.repo("shop")
+        with mock.patch.object(cmv, "write_atomic", side_effect=OSError(28, "No space left on device")), \
+             mock.patch.object(cmv.shutil, "rmtree"):
+            code, out = self.run_cmv("--apply", self.docs / "shop", self.docs / "repos")
+        self.assertIn("could not be fully removed", out)
+        self.assertEqual(cmv.past_moves(self.env), [])  # its moves.json went first
+
+
+class TestRealProcess(FakeHome):
+    """claude-mv as a real process with a fake HOME: pipes, closed descriptors, shell loops."""
+
+    def cmd(self, *args, patch=""):
+        prog = ("import sys, os, signal; from importlib.machinery import SourceFileLoader as L; "
+                "m = L('m', %r).load_module(); m.running_sessions = lambda env: ([], True); %s m.run()"
+                % (str(ROOT / "claude-mv"), patch))
+        return [sys.executable, "-c", prog] + [str(a) for a in args]
+
+    def env_vars(self):
+        return dict(os.environ, HOME=str(self.home))
+
+    def test_broken_stdout_keeps_stderr(self):
+        self.repo("shop")
+        (self.docs / "repos" / "shop").mkdir(parents=True)  # refused
+        r, w = os.pipe()
+        os.close(r)  # nobody reads stdout
+        p = subprocess.run(self.cmd("--apply", self.docs / "shop", self.docs / "repos"), stdout=w,
+                           stderr=subprocess.PIPE, text=True, env=self.env_vars())
+        os.close(w)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("nothing changed", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_broken_stdout_on_success(self):
+        self.repo("shop")
+        r, w = os.pipe()
+        os.close(r)
+        p = subprocess.run(self.cmd("--apply", self.docs / "shop", self.docs / "repos"), stdout=w,
+                           stderr=subprocess.PIPE, text=True, env=self.env_vars())
+        os.close(w)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(self.folders(), [self.slug("repos/shop")])
+
+    def test_closed_stdout_descriptor(self):
+        self.repo("shop")
+        args = " ".join(shlex.quote(a) for a in self.cmd(self.docs / "shop", self.docs / "repos"))
+        p = subprocess.run(["bash", "-c", args + " >&-"], stderr=subprocess.PIPE, text=True, env=self.env_vars())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_ctrl_c_stops_an_enclosing_shell_loop(self):
+        self.repo("a")
+        self.repo("b", sessions=("s2",))
+        # Ctrl-C at a terminal goes to the whole process group: the shell and claude-mv both get it
+        patch = ("real = m.write_atomic; "
+                 "m.write_atomic = lambda p, d: (os.killpg(os.getpgrp(), signal.SIGINT), real(p, d)); ")
+        one = " ".join(shlex.quote(a) for a in self.cmd("--apply", "DIR", self.docs / "repos", patch=patch))
+        one = one.replace(" DIR ", ' "$d" ')
+        script = "for d in %s %s; do %s; done; echo LOOP CONTINUED" % (
+            shlex.quote(str(self.docs / "a")), shlex.quote(str(self.docs / "b")), one)
+        p = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           env=self.env_vars(), start_new_session=True)  # its own group, away from the tests
+        self.assertNotIn("LOOP CONTINUED", p.stdout)
+        self.assertEqual(p.returncode, -signal.SIGINT, p.stderr)  # the shell itself stopped by Ctrl-C
+        self.assertIn("it was completed first", p.stderr)
+        self.assertTrue((self.docs / "repos" / "a").is_dir())   # the move in progress finished
+        self.assertTrue((self.docs / "b").is_dir())             # the loop stopped before the next one
 
 
 class TestRunningSessions(unittest.TestCase):
