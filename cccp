@@ -871,7 +871,8 @@ Each session file is one Claude Code conversation between me and Claude, oldest 
   from build to build. The title is the file's first line and is listed in this index.
 - Subagent and workflow transcripts are in a folder named after the session file, linked from its header.
 - Tool output is mostly left out. Where I edited or rewound a message, both versions may appear.
-- **Ignore `.old/` and `.building-*` folders.** They hold earlier, stale builds.
+- **Ignore `.old/` and `.building-*` folders.** They hold earlier, stale builds. If you do need history,
+  read `.old/README.md` first: project folder names change when a project moves.
 """
 
 

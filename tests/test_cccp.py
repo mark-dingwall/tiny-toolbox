@@ -401,6 +401,10 @@ class TestBuild(BuildCase):
         self.assertTrue(cccp.slugify(path).endswith("-segment-0-6oyyzk"))
         self.assertEqual(len(cccp.slugify(path)), 207)
 
+    def test_index_points_at_old_readme(self):
+        self.run_build(0)
+        self.assertIn("`.old/README.md`", (self.dst / "INDEX.md").read_text())
+
     def test_layout_titles_agents_index(self):
         self.run_build(0)
         shop = self.dst / "code-shop"
