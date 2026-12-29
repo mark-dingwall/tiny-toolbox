@@ -5,14 +5,17 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-cccp = SourceFileLoader("cccp", str(ROOT / "cccp")).load_module()
+sys.path.insert(0, str(ROOT.parent / "shared"))
+from load_script import load_script  # noqa: E402
+
+cccp = load_script("cccp", ROOT / "cccp")
 
 HOME = Path("/Users/tester")
 CWD = "/Users/tester/code/shop"

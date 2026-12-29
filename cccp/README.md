@@ -4,7 +4,7 @@
 
 **C**opy-**C**onvert-**C**laude-**P**rompts. `cccp` turns every Claude Code transcript in `~/.claude/projects` into readable markdown in `~/Documents/claude-transcripts/`. The Claude desktop app, in voice mode for example, can then read and talk about past sessions. It can't read `~/.claude` itself.
 
-Everything stays on your machine. `cccp` only reads local files and writes local files. It's one Python script with no dependencies beyond the standard library.
+Everything stays on your machine. `cccp` only reads local files and writes local files. It's Python with no dependencies beyond the standard library.
 
 ## Install
 

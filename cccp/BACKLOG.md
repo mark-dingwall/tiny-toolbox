@@ -36,5 +36,4 @@ Nits and ideas from code review that weren't worth doing yet. None of them lose 
 - **A failed `old_dir.mkdir` in `rotate()`** still prints "previous output: <old_dir>", even though nothing was moved there.
 - **Skipping an empty session** also skips any subagents or workflows it has, without saying so. This hasn't happened in the real data.
 - **Tests:** `test_bad_built_at`'s parent check is vacuous; the escape check is the one that matters. The `cccp.shutil.move` patch is process-wide; `mock.patch.object` would read better.
-- **Tests use `SourceFileLoader.load_module()`,** which is deprecated in newer Pythons. Switch to `importlib.util.spec_from_loader` plus `module_from_spec` when moving past 3.9.
 - **Style differs from prex.** prex uses f-strings and `os.path`; cccp uses `%`-formatting and pathlib. It's harmless.

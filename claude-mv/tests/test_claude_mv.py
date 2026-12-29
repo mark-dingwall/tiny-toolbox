@@ -11,12 +11,15 @@ import os
 import shutil
 import tempfile
 import unittest
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-cmv = SourceFileLoader("claude_mv", str(ROOT / "claude-mv")).load_module()
+SHARED = str(ROOT.parent / "shared")
+sys.path.insert(0, SHARED)
+from load_script import load_script  # noqa: E402
+
+cmv = load_script("claude_mv", ROOT / "claude-mv")
 
 
 def snapshot(root: Path, skip=(".claude/backups",)) -> dict:
@@ -768,8 +771,8 @@ class TestExitBySignal(unittest.TestCase):
     """A held-back signal must end the process by that signal, so an enclosing shell script stops."""
 
     def child(self, code, ignore_sigint=False):
-        prog = ("from importlib.machinery import SourceFileLoader as L; m = L('m', %r).load_module(); "
-                "m.main = lambda: %d; m.run()" % (str(ROOT / "claude-mv"), code))
+        prog = ("import sys; sys.path.insert(0, %r); from load_script import load_script; m = load_script('m', %r); "
+                "m.main = lambda: %d; m.run()" % (SHARED, str(ROOT / "claude-mv"), code))
         pre = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if ignore_sigint else None
         return subprocess.run([sys.executable, "-c", prog], preexec_fn=pre).returncode
 
@@ -844,9 +847,9 @@ class TestRealProcess(FakeHome):
     """claude-mv as a real process with a fake HOME: pipes, closed descriptors, shell loops."""
 
     def cmd(self, *args, patch=""):
-        prog = ("import sys, os, signal; from importlib.machinery import SourceFileLoader as L; "
-                "m = L('m', %r).load_module(); m.running_sessions = lambda env: ([], True); %s m.run()"
-                % (str(ROOT / "claude-mv"), patch))
+        prog = ("import sys, os, signal; sys.path.insert(0, %r); from load_script import load_script; "
+                "m = load_script('m', %r); m.running_sessions = lambda env: ([], True); %s m.run()"
+                % (SHARED, str(ROOT / "claude-mv"), patch))
         return [sys.executable, "-c", prog] + [str(a) for a in args]
 
     def env_vars(self):

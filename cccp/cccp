@@ -8,7 +8,7 @@ to read. The previous build moves to .old/<its build time>/.
     cccp              rebuild everything
     cccp --cull N     delete .old/* except the N newest
 
-One script, Python 3.9+, standard library only.
+Python 3.9+, standard library only.
 """
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "shared"))
+from claude_paths import slugify  # noqa: E402
 
 HOME = Path.home()
 SRC = HOME / ".claude" / "projects"
@@ -84,41 +87,6 @@ def parse_ts(value: Any) -> Optional[dt.datetime]:
         return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
     except ValueError:
         return None
-
-
-SLUG_MAX = 200
-
-
-def slugify(path: str) -> str:
-    """How Claude Code names a project folder: every non-alphanumeric character becomes '-'.
-
-    Claude Code does this in JavaScript, per UTF-16 unit, so a character beyond U+FFFF (an emoji) gives
-    '--'. A slug over 200 characters is cut to 200 and given '-' plus a hash of the path (checked against
-    Claude Code 2.1.346; the same rules as kram/claude-mv).
-    """
-    slug = re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
-    if len(slug) <= SLUG_MAX:
-        return slug
-    return slug[:SLUG_MAX] + "-" + base36(abs(js_string_hash(path)))
-
-
-def js_string_hash(text: str) -> int:
-    """JavaScript's classic string hash (h = h*31 + code unit, as a signed 32-bit int), over UTF-16 code units."""
-    h = 0
-    data = text.encode("utf-16-le", errors="surrogatepass")
-    for i in range(0, len(data), 2):
-        h = (h * 31 + int.from_bytes(data[i:i + 2], "little")) & 0xFFFFFFFF
-    return h - (1 << 32) if h >= 1 << 31 else h
-
-
-def base36(n: int) -> str:
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    out = ""
-    while True:
-        n, r = divmod(n, 36)
-        out = digits[r] + out
-        if not n:
-            return out
 
 
 def out_name(path: str, home: Path) -> str:
