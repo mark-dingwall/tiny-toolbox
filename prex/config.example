@@ -1,0 +1,20 @@
+# prex config. Lines starting with # are comments.
+
+[dirs]
+# Folders to scan, recursively. ~ is allowed.
+~/Documents
+
+[exclude]
+# A bare name (no /) skips any folder or file with that name, anywhere.
+# A path (contains / or starts with ~) skips that path and everything under it.
+.git
+node_modules
+~/Documents/tools/proschi
+
+[options]
+# Skip files that git ignores (true/false). `prex --all` overrides this for one view.
+gitignore = true
+# The Proschi web viewer to serve.
+viewer = ~/.claude/skills/codebase-to-proschi/scripts/runtimes/proschi
+# Draw a small picture of each diagram (true/false).
+thumbnails = true
