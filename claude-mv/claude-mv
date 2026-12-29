@@ -1,0 +1,1033 @@
+#!/usr/bin/env python3
+"""claude-mv: move folders and take their Claude Code sessions, memory and settings with them.
+
+Claude Code files a folder's sessions under ~/.claude/projects/<slug of its path>/, its settings
+under ~/.claude.json -> projects["<path>"] and its prompt history in ~/.claude/history.jsonl.
+A plain `mv` leaves all of them behind.
+
+    claude-mv SRC... DEST_DIR            dry run: show what would happen, change nothing
+    claude-mv --apply SRC... DEST_DIR    do it
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+
+SLUG_MAX = 200
+
+
+def slugify(path: str) -> str:
+    """How Claude Code names a project folder: every non-alphanumeric character becomes '-'.
+
+    Claude Code does this in JavaScript, per UTF-16 unit, so a character beyond U+FFFF (an emoji) gives
+    '--'. A slug over 200 characters is cut to 200 and given '-' plus a hash of the path (checked against
+    Claude Code 2.1.346).
+    """
+    slug = raw_slug(path)
+    if len(slug) <= SLUG_MAX:
+        return slug
+    return slug[:SLUG_MAX] + "-" + base36(abs(js_string_hash(path)))
+
+
+def raw_slug(path: str) -> str:
+    """The slug before Claude Code's length cut."""
+    return re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
+
+
+def js_string_hash(text: str) -> int:
+    """JavaScript's classic string hash (h = h*31 + code unit, as a signed 32-bit int), over UTF-16 code units."""
+    h = 0
+    data = text.encode("utf-16-le", errors="surrogatepass")
+    for i in range(0, len(data), 2):
+        h = (h * 31 + int.from_bytes(data[i:i + 2], "little")) & 0xFFFFFFFF
+    return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def base36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+        if not n:
+            return out
+
+
+def fold(path: str) -> str:
+    """A path as a case-insensitive, normalisation-insensitive file system (macOS's default) compares it."""
+    return unicodedata.normalize("NFD", path).casefold()
+
+
+def is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def rebase(path: str, old: str, new: str) -> str:
+    return new + path[len(old):]
+
+
+class Env:
+    """Where Claude Code keeps its data, relative to a home folder (a fake one in tests)."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.projects = home / ".claude" / "projects"
+        self.config = home / ".claude.json"
+        self.history = home / ".claude" / "history.jsonl"
+        self.sessions = home / ".claude" / "sessions"
+        self.backups = home / ".claude" / "backups" / "claude-mv"
+
+
+class Failed(Exception):
+    """A problem worth one line to the user, not a traceback."""
+
+    def __init__(self, msg: str, code: int = 1, undone: bool = False, stuck: Optional[List[str]] = None):
+        super().__init__(msg)
+        self.code = code
+        self.undone = undone  # a failed apply whose every change was undone
+        self.stuck = stuck or []  # a failed apply: the changes that could not be undone
+
+
+# --- paths as Claude Code sees them -------------------------------------------
+
+def on_disk_name(parent: str, name: str) -> str:
+    """name as it is spelled on disk in parent.
+
+    macOS ignores case and Unicode form (NFC/NFD) when looking a name up, but Claude Code records the
+    stored spelling. Only a name that exists as typed is respelled, so a case-sensitive volume never
+    swaps in a different folder.
+    """
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return name
+    if name in names or not os.path.lexists(os.path.join(parent, name)):
+        return name
+    same = [n for n in names if fold(n) == fold(name)]
+    return same[0] if len(same) == 1 else name
+
+
+def true_path(path: str) -> str:
+    """The path Claude Code would record: symlinks resolved, each part spelled as on disk.
+
+    Parts that don't exist yet are kept as typed.
+    """
+    path = os.path.abspath(path)
+    rest: List[str] = []
+    while not os.path.exists(path) and path != "/":
+        path, tail = os.path.split(path)
+        rest.insert(0, tail)
+    out = "/"
+    for part in Path(os.path.realpath(path)).parts[1:]:
+        out = os.path.join(out, on_disk_name(out, part))
+    return os.path.join(out, *rest) if rest else out
+
+
+def source_path(src: str) -> str:
+    """A SRC as Claude Code records it. The SRC itself isn't resolved: a symlink moves as a link, like mv."""
+    parent, name = os.path.split(os.path.abspath(src).rstrip("/") or "/")
+    parent = true_path(parent)
+    return os.path.join(parent, on_disk_name(parent, name))
+
+
+# --- reading what Claude Code has stored --------------------------------------
+
+def load_config(env: Env) -> dict:
+    if not env.config.exists():
+        return {}
+    try:
+        with open(env.config, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise Failed("can't read %s: %s" % (env.config, e))
+
+
+def jsonl_cwds(folder: Path) -> List[str]:
+    """Every distinct cwd recorded in a session folder's .jsonl files."""
+    seen: Dict[str, None] = {}
+    for p in sorted(folder.glob("*.jsonl")):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"cwd"' not in line:
+                        continue
+                    try:
+                        c = json.loads(line).get("cwd")
+                    except (ValueError, AttributeError):
+                        continue
+                    if isinstance(c, str) and c:
+                        seen.setdefault(c, None)
+        except OSError:
+            continue
+    return list(seen)
+
+
+def folder_paths(folder: Path, config_keys: List[str], history_projects: List[str] = (),
+                 past_moves: List[Tuple[str, str]] = ()) -> List[str]:
+    """The real paths a session folder belongs to: usually one, none if nothing says.
+
+    Slugs are lossy ('app/api' and 'app-api' share one), so a path counts only if its slug is exactly
+    the folder's name, never guessed from the name itself. The sessions' own recorded cwds (also as
+    carried through earlier claude-mv moves) say whose sessions the folder holds. ~/.claude.json keys
+    and prompt history projects only stand in when none of those paths exists any more, as after a
+    move: a key alone is no sign that a folder holds that path's sessions. Paths that exist win over
+    ones that don't, which are left over from a move or a deleted project.
+    """
+    def matching(paths) -> List[str]:
+        return list(dict.fromkeys(p for p in paths if slugify(p) == folder.name))
+
+    cwds = jsonl_cwds(folder)
+    recorded = matching(list(cwds) + [follow(c, past_moves) for c in cwds])
+    others = matching(list(config_keys) + list(history_projects))
+    for tier in (recorded, others):
+        live = [p for p in tier if os.path.isdir(p)]
+        if live:
+            return live
+    return recorded or others
+
+
+def follow(path: str, past_moves: List[Tuple[str, str]]) -> str:
+    """Where path went through earlier claude-mv moves, oldest first."""
+    for old, new in past_moves:
+        if is_within(path, old):
+            path = rebase(path, old, new)
+    return path
+
+
+def past_moves(env: Env) -> List[Tuple[str, str]]:
+    """(from, to) of every folder moved by earlier runs, from the backups' moves.json, oldest first.
+
+    A run that was undone removes its backup, and a .partial backup never ran, so neither counts.
+    Runs are ordered by the UTC time they recorded (folder names are local time).
+    """
+    runs = []
+    if not env.backups.is_dir():
+        return []
+    for d in env.backups.iterdir():
+        if d.name.endswith(".partial"):
+            continue
+        try:
+            data = json.loads((d / "moves.json").read_text(encoding="utf-8"))
+            moves = data["moves"] if isinstance(data, dict) else data
+            when = data.get("at", "") if isinstance(data, dict) else ""
+            pairs = [(m["from"], m["to"]) for m in moves
+                     if isinstance(m.get("from"), str) and isinstance(m.get("to"), str)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        runs.append((str(when), d.name, pairs))
+    return [pair for _, _, pairs in sorted(runs) for pair in pairs]
+
+
+def slug_prefix(path: str) -> str:
+    """What the slug of anything inside path starts with (long slugs end in a hash, so cut before it)."""
+    raw = raw_slug(path)
+    return raw + "-" if len(raw) < SLUG_MAX else raw[:SLUG_MAX]
+
+
+def history_projects(env: Env) -> List[str]:
+    """Every distinct project path in the prompt history. Empty if it can't be read."""
+    seen: Dict[str, None] = {}
+    try:
+        with open(env.history, encoding="utf-8", errors="surrogateescape") as f:
+            for line in f:
+                try:
+                    p = json.loads(line).get("project")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(p, str) and p:
+                    seen.setdefault(p, None)
+    except OSError:
+        pass
+    return list(seen)
+
+
+def running_sessions(env: Env) -> Tuple[List[Tuple[str, str]], bool]:
+    """(pid, cwd) of running Claude Code sessions, and whether any way of looking worked.
+
+    Two sources: Claude Code's own registry (~/.claude/sessions/<pid>.json, any install), and
+    ps + lsof (the native install's process is named after its version in lsof, so ps finds it).
+    """
+    found: Dict[Tuple[str, str], None] = {}
+    checked = False
+    if env.sessions.is_dir():
+        checked = True
+        for f in env.sessions.glob("*.json"):
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+                pid, cwd = int(d["pid"]), d["cwd"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if pid_alive(pid) and isinstance(cwd, str):
+                found[(str(pid), cwd)] = None
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=20)
+        pids = [pid for pid, _, comm in (l.strip().partition(" ") for l in ps.stdout.splitlines())
+                if os.path.basename(comm.strip()) == "claude" or "/claude/versions/" in comm]
+        if ps.returncode == 0 and not pids:
+            checked = True
+        if pids:
+            out = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fpn"],
+                                 capture_output=True, text=True, timeout=20).stdout
+            checked = checked or bool(out)
+            pid = ""
+            for line in out.splitlines():
+                if line.startswith("p"):
+                    pid = line[1:]
+                elif line.startswith("n"):
+                    found[(pid, line[1:])] = None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return list(found), checked
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def device(path: str) -> Optional[int]:
+    """The disk path is on (for a symlink, the link's own disk), or its nearest existing parent's."""
+    while path and not os.path.lexists(path):
+        path = os.path.dirname(path)
+    try:
+        return os.lstat(path).st_dev
+    except OSError:
+        return None
+
+
+# --- planning ------------------------------------------------------------------
+
+class Move:
+    def __init__(self, typed: str, src: str, dst: str):
+        self.typed = typed
+        self.src = src                                   # old path, as Claude Code records it
+        self.dst = dst                                   # new path
+        self.folders: List[Tuple[Path, Path]] = []       # (old session folder, new session folder)
+        self.keys: List[Tuple[str, str]] = []            # (old ~/.claude.json project key, new key)
+        self.problems: List[str] = []
+
+
+class Plan:
+    def __init__(self, env: Env):
+        self.env = env
+        self.moves: List[Move] = []
+        self.notes: List[str] = []
+        self.config: dict = {}
+        self.new_config: Optional[dict] = None
+        self.repo_paths: List[Tuple[str, str, str]] = []  # githubRepoPaths changes: (repo, old, new)
+        self.history = 0                                 # prompt history entries to update
+        self.leftovers: List[str] = []
+
+    @property
+    def problems(self) -> List[str]:
+        return [p for m in self.moves for p in m.problems]
+
+    def renames(self) -> Dict[str, str]:
+        return {m.src: m.dst for m in self.moves}
+
+
+def make_plan(env: Env, srcs: List[str], dest_dir: str) -> Plan:
+    """Work out every move and check all of it before anything changes."""
+    plan = Plan(env)
+    plan.config = load_config(env)
+    keys = list((plan.config.get("projects") or {}).keys())
+    for typed in list(srcs) + [dest_dir]:
+        if typed.startswith("~"):
+            raise Failed("%s starts with '~', which the shell didn't expand: leave out the quotes" % typed)
+    dest = true_path(dest_dir)
+    if os.path.exists(dest) and not os.path.isdir(dest):
+        raise Failed("%s is not a folder" % dest_dir)
+
+    for s in srcs:
+        src = source_path(s)
+        m = Move(s, src, os.path.join(dest, os.path.basename(src)))
+        if not os.path.lexists(src):
+            m.problems.append("%s doesn't exist" % s)
+        elif not os.path.isdir(src):
+            m.problems.append("%s is not a folder" % s)
+        if os.path.dirname(src) == dest:  # both are spelled as on disk already
+            m.problems.append("%s is already in %s" % (s, dest_dir))
+        elif os.path.lexists(m.dst):
+            m.problems.append("%s already exists" % m.dst)
+        if is_within(dest, src):
+            m.problems.append("can't move %s into itself" % s)
+        if device(src) is not None and device(src) != device(dest):
+            m.problems.append("%s is on another disk than %s: claude-mv only moves within one disk" % (s, dest_dir))
+        plan.moves.append(m)
+
+    for a in plan.moves:
+        for b in plan.moves:
+            if a is not b and is_within(a.src, b.src):
+                a.problems.append("%s is inside %s, which is also being moved" % (a.typed, b.typed)
+                                  if a.src != b.src else "%s is given twice" % a.typed)
+    dsts = [fold(m.dst) for m in plan.moves]  # macOS would see App and app as one name
+    for m in plan.moves:
+        if dsts.count(fold(m.dst)) > 1:
+            m.problems.append("more than one folder would move to %s" % m.dst)
+
+    _claim_session_folders(plan, keys, history_projects(env), past_moves(env))
+    for m in plan.moves:
+        m.keys = [(k, rebase(k, m.src, m.dst)) for k in keys if is_within(k, m.src)]
+        for _, new in m.keys:
+            if new in keys:
+                m.problems.append("~/.claude.json already has settings for %s" % new)
+
+    running, checked = running_sessions(env)
+    for m in plan.moves:
+        for pid, cwd in running:
+            if is_within(fold(cwd), fold(m.src)):
+                m.problems.append("Claude Code (pid %s) is running in %s: quit it first" % (pid, cwd))
+    if not checked:
+        plan.notes.append("couldn't check for running Claude Code sessions: make sure none runs in these folders")
+
+    if not plan.problems:
+        plan.new_config = updated_config(plan.config, plan.renames(), plan)
+        try:
+            encode_config(plan.new_config)
+        except ValueError as e:
+            raise Failed("can't write ~/.claude.json back: %s" % e)
+        try:
+            plan.history = len(history_changes(env, plan.renames()))
+        except OSError as e:
+            plan.notes.append("prompt history can't be read (%s), so it won't be updated" % e)
+        plan.leftovers = leftovers(plan) + [w for m in plan.moves for w in worktree_checks(m, env.home)]
+    return plan
+
+
+def _claim_session_folders(plan: Plan, keys: List[str], history: List[str], past: List[Tuple[str, str]]) -> None:
+    env = plan.env
+    folders = sorted(d for d in env.projects.iterdir() if d.is_dir()) if env.projects.is_dir() else []
+    claims: Dict[Path, List[Move]] = {}
+    for d in folders:
+        paths = folder_paths(d, keys, history, past)
+        for m in plan.moves:
+            mine = paths or ([m.src] if d.name == slugify(m.src) else [])  # nothing recorded: exact slug only
+            inside = [p for p in mine if is_within(p, m.src)]
+            if not inside:
+                continue
+            if len(inside) < len(mine):
+                m.problems.append("%s holds sessions of %s and of %s: move or split it by hand"
+                                  % (d.name, inside[0], [p for p in mine if p not in inside][0]))
+            claims.setdefault(d, []).append(m)
+            new = env.projects / slugify(rebase(inside[0], m.src, m.dst))
+            if new != d:  # slugs are lossy: the old and new path may share one, and then nothing moves
+                m.folders.append((d, new))
+            if new != d:
+                # Another live folder may have settings or history that share this session folder's name,
+                # and so its memory: it loses that once the folder moves.
+                sharing = [p for p in list(keys) + list(history)
+                           if slugify(p) == d.name and not is_within(p, m.src) and os.path.isdir(p)
+                           and not any(is_within(p, o.src) and slugify(rebase(p, o.src, o.dst)) == new.name
+                                       for o in plan.moves)]
+                if sharing:
+                    plan.notes.append("%s shares session folder %s by name; it moves with %s, so %s no longer sees "
+                                      "its memory" % (tilde(sharing[0], env.home), d.name, tilde(m.src, env.home),
+                                                      tilde(sharing[0], env.home)))
+            if new.exists() and new != d:
+                others = [p for p in folder_paths(new, keys, history, past) if not is_within(p, m.dst)]
+                if others:
+                    plan.notes.append("%s also holds sessions of %s: they will share it, as Claude Code's naming forces"
+                                      % (new.name, tilde(others[0], env.home)))
+        if not paths and d not in claims and any(d.name.startswith(slug_prefix(m.src)) for m in plan.moves):
+            plan.notes.append("%s has no recorded path, so it is left where it is" % d.name)
+        if d not in claims:
+            for m in plan.moves:  # a moved path whose session folder stays, because it holds another path's sessions
+                mine = [k for k in list(keys) + list(history) if slugify(k) == d.name and is_within(k, m.src)]
+                if mine and paths:
+                    plan.notes.append("%s's settings or history move, but session folder %s holds the sessions of %s and stays, "
+                                      "with any memory in it" % (tilde(mine[0], env.home), d.name,
+                                                                 tilde(paths[0], env.home)))
+
+    moving = {old.name.casefold() for m in plan.moves for old, _ in m.folders}
+    targets: Dict[str, Path] = {}  # by folded name: ~/.claude may be on a case-insensitive disk
+    for d, ms in claims.items():
+        if len(ms) > 1:
+            for m in ms:
+                m.problems.append("%s is claimed by more than one move" % d.name)
+    for m in plan.moves:
+        for old, new in m.folders:
+            if new.name.casefold() in targets:
+                m.problems.append("%s and %s would both become %s"
+                                  % (targets[new.name.casefold()].name, old.name, new.name))
+            targets[new.name.casefold()] = old
+            if new.name.casefold() in moving:
+                m.problems.append("%s would land on %s, which is also being moved: move them in separate runs"
+                                  % (old.name, new.name))
+            elif new.exists():
+                for c in merge_collisions(old, new):
+                    m.problems.append("%s already has %s" % (new.name, c))
+
+
+def git_repos(root: str, depth: int = 3) -> List[str]:
+    """Folders at or below root (up to depth levels) that hold a .git, not looking inside a repo."""
+    if os.path.lexists(os.path.join(root, ".git")):
+        return [root]
+    if depth == 0:
+        return []
+    out = []
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return out
+    for e in entries:
+        if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name != "node_modules":
+            out += git_repos(e.path, depth - 1)
+    return out
+
+
+def worktree_checks(m: "Move", home: Path) -> List[str]:
+    """Git worktrees record each other's absolute paths, so moving one breaks the link. Point at the fix.
+
+    Looks at SRC and the repos a few levels below it.
+    """
+    out = []
+    for repo in git_repos(m.src):
+        new = rebase(repo, m.src, m.dst)
+        git = os.path.join(repo, ".git")
+        if os.path.isfile(git):
+            try:
+                with open(git, encoding="utf-8", errors="replace") as f:
+                    pointer = f.readline()
+            except OSError:
+                continue
+            if pointer.startswith("gitdir:") and "/worktrees/" in pointer:  # not a submodule
+                out.append("%s is a git worktree: run `git worktree repair %s` in its main repository"
+                           % (tilde(repo, home), tilde(new, home)))
+        elif os.path.isdir(os.path.join(git, "worktrees")) and os.listdir(os.path.join(git, "worktrees")):
+            out.append("%s has git worktrees: run `git -C %s worktree repair`, plus `git worktree repair <path>` "
+                       "for any worktree that moved with it" % (tilde(repo, home), tilde(new, home)))
+    return out
+
+
+def merge_collisions(src: Path, dst: Path, root: Optional[Path] = None) -> List[str]:
+    """Files that exist in both trees (relative to dst), which would stop a merge of src into dst."""
+    root = root or dst
+    out = []
+    for child in sorted(src.iterdir()):
+        other = dst / child.name
+        if not os.path.lexists(other):
+            continue
+        if child.is_dir() and other.is_dir() and not child.is_symlink() and not other.is_symlink():
+            out += merge_collisions(child, other, root)
+        else:
+            out.append(str(other.relative_to(root)))
+    return out
+
+
+def updated_config(config: dict, renames: Dict[str, str], plan: Optional[Plan] = None) -> dict:
+    """config with moved paths changed in its project keys and githubRepoPaths. Raises Failed on a clash."""
+    def new_path(p):
+        for old, new in renames.items():
+            if isinstance(p, str) and is_within(p, old):
+                return rebase(p, old, new)
+        return p
+
+    out = dict(config)
+    projects = config.get("projects")
+    if isinstance(projects, dict):
+        moved = {k: new_path(k) for k in projects}
+        for k, n in moved.items():
+            if n != k and n in projects:
+                raise Failed("~/.claude.json already has settings for %s" % n)
+        out["projects"] = {moved[k]: v for k, v in projects.items()}
+    repos = config.get("githubRepoPaths")
+    if isinstance(repos, dict):
+        new_repos, changed = {}, []
+        for repo, paths in repos.items():
+            if isinstance(paths, list):
+                new = []
+                for p in paths:
+                    n = new_path(p)
+                    if n != p:
+                        changed.append((repo, p, n))
+                    if n == p or n not in new:  # only a rewritten path can newly duplicate another
+                        new.append(n)
+                new_repos[repo] = new
+            else:
+                new_repos[repo] = paths
+        out["githubRepoPaths"] = new_repos
+        if plan is not None:
+            plan.repo_paths = changed
+    return out
+
+
+def encode_config(config: dict) -> bytes:
+    """The bytes to write, 2-space indented like Claude Code's. Lone surrogates fall back to \\u escapes."""
+    try:
+        return json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(config, indent=2, ensure_ascii=True).encode("utf-8")
+
+
+def history_line_changes(lines: List[str], renames: Dict[str, str]) -> Dict[int, str]:
+    """Line number -> rewritten line, for prompt history entries whose project moved."""
+    out: Dict[int, str] = {}
+    for i, line in enumerate(lines):
+        if '"project"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+            p = rec.get("project")
+        except (ValueError, AttributeError):
+            continue
+        for old, new in renames.items():
+            if isinstance(p, str) and is_within(p, old):
+                rec["project"] = rebase(p, old, new)
+                text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+                try:
+                    text.encode("utf-8")
+                except UnicodeEncodeError:  # a lone surrogate: keep it escaped
+                    text = json.dumps(rec, separators=(",", ":"))
+                out[i] = text + ("\n" if line.endswith("\n") else "")
+                break
+    return out
+
+
+def history_changes(env: Env, renames: Dict[str, str]) -> Dict[int, str]:
+    if not env.history.exists():
+        return {}
+    text = env.history.read_bytes().decode("utf-8", errors="surrogateescape")
+    return history_line_changes(re.findall(r"[^\n]*\n|[^\n]+$", text), renames)
+
+
+def count_path(text: str, path: str) -> int:
+    """Mentions of path in text, not counting longer names (/x/app does not count /x/app-api or /x/app.md)."""
+    return len(re.findall(re.escape(path) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", text))
+
+
+def leftovers(plan: Plan) -> List[str]:
+    """Old paths that will still be mentioned after the move. Reported, not changed."""
+    env, out = plan.env, []
+    # The rewritten keys and githubRepoPaths hold new paths, which may start with an old one ('app old/app')
+    config = {k: v for k, v in (plan.new_config or {}).items() if k != "githubRepoPaths"}
+    config["projects"] = list((config.get("projects") or {}).values())
+    config_text = json.dumps(config, ensure_ascii=False)
+    for m in plan.moves:
+        home_form = tilde(m.src, env.home)
+        for old, _ in m.folders:
+            for md in sorted(old.glob("memory/**/*.md")):
+                text = md.read_text(encoding="utf-8", errors="replace")
+                n = count_path(text, m.src) + (count_path(text, home_form) if home_form != m.src else 0)
+                if n:
+                    out.append("memory file %s mentions %s %d time(s)" % (md.relative_to(old), home_form, n))
+        n = count_path(config_text, json.dumps(m.src, ensure_ascii=False)[1:-1])
+        if n:
+            out.append("~/.claude.json still mentions %s %d time(s), e.g. in MCP server or tool settings" % (home_form, n))
+    return out
+
+
+# --- doing it, all or nothing --------------------------------------------------
+
+class Interrupted(Exception):
+    def __init__(self, sig: int):
+        super().__init__(signal.Signals(sig).name)
+        self.code = 128 + sig
+
+
+class Journal:
+    """Every change made so far, so a failure can be undone in reverse.
+
+    Each step is recorded before it is made, and undo checks what actually happened, so a failure at
+    any point (even in the middle of a step) is undone correctly. Signals are held back while apply
+    runs (see Signals) and acted on between steps.
+    """
+
+    def __init__(self, signals: "Signals"):
+        self.steps: List[Tuple[str, str, str]] = []
+        self.signals = signals
+
+    def _do(self, kind: str, a, b, fn) -> None:
+        self.signals.check()
+        self.steps.append((kind, str(a), str(b)))
+        try:
+            fn()
+        except OSError:  # the system refused, so nothing changed
+            self.steps.pop()
+            raise
+        # Anything else (an interrupt) may come after the change was made: the step stays, and undo
+        # looks at what is actually on disk.
+
+    def rename(self, a, b) -> None:
+        self._do("rename", a, b, lambda: os.rename(a, b))
+
+    def mkdir(self, d) -> None:
+        self._do("mkdir", d, "", lambda: os.mkdir(d))
+
+    def rmdir(self, d) -> None:
+        mode = os.stat(d).st_mode & 0o7777
+        self._do("rmdir", d, oct(mode), lambda: os.rmdir(d))
+
+    def undo(self) -> List[str]:
+        """Reverse every step. Returns the steps that could not be undone."""
+        stuck = []
+        for kind, a, b in reversed(self.steps):
+            try:
+                if kind == "rename":
+                    if os.path.lexists(b) and not os.path.lexists(a):
+                        os.rename(b, a)
+                    elif not (os.path.lexists(a) and not os.path.lexists(b)):  # else: it never happened
+                        raise OSError("both or neither of the two paths exist")
+                elif kind == "mkdir":
+                    if os.path.isdir(a):
+                        os.rmdir(a)
+                elif not os.path.isdir(a):
+                    os.mkdir(a)
+                    if b:
+                        os.chmod(a, int(b, 8))
+            except OSError as e:
+                stuck.append("%s %s %s (%s)" % (kind, a, b, e))
+        return stuck
+
+
+class Signals:
+    """Holds back Ctrl-C, closing the terminal and kill from the backup to the end: they are acted on
+    between steps (check), so no step is cut in half and the undo itself can't be interrupted."""
+
+    NAMES = ("SIGINT", "SIGTERM", "SIGHUP")
+
+    def __init__(self):
+        self.received: Optional[int] = None
+        self.saved: Dict[int, object] = {}
+
+    def __enter__(self):
+        for name in self.NAMES:
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                if signal.getsignal(sig) is signal.SIG_IGN:  # e.g. SIGHUP under nohup: keep ignoring it
+                    continue
+                self.saved[sig] = signal.signal(sig, self._note)
+            except (ValueError, OSError):  # not the main thread: leave signals alone
+                pass
+        return self
+
+    def __exit__(self, *exc):
+        for sig, handler in self.saved.items():
+            signal.signal(sig, handler)
+
+    def _note(self, sig, frame):
+        self.received = self.received or sig
+
+    def check(self) -> None:
+        if self.received:
+            raise Interrupted(self.received)
+
+
+def makedirs(j: Journal, d: str) -> None:
+    if os.path.isdir(d):
+        return
+    makedirs(j, os.path.dirname(d))
+    j.mkdir(d)
+
+
+def merge_tree(j: Journal, src: Path, dst: Path) -> None:
+    """Move src into dst: entries dst lacks are moved, folders both have are merged."""
+    if not dst.exists():
+        j.rename(src, dst)
+        return
+    for child in sorted(src.iterdir()):
+        other = dst / child.name
+        if os.path.lexists(other):
+            merge_tree(j, child, other)  # both folders: the plan has ruled out file clashes
+        else:
+            j.rename(child, other)
+    j.rmdir(src)
+
+
+def backup(plan: Plan, signals: Signals) -> Path:
+    """Copy what will change to ~/.claude/backups/claude-mv/<time>/. Built aside, so it is whole or absent."""
+    env = plan.env
+    dest = env.backups / dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+    part = dest.with_name(dest.name + ".partial")
+    try:
+        (part / "projects").mkdir(parents=True)
+        if env.config.exists():
+            shutil.copy2(env.config, part / env.config.name)
+        if env.history.exists() and os.access(env.history, os.R_OK):  # history is best effort throughout
+            shutil.copy2(env.history, part / env.history.name)
+        for m in plan.moves:
+            for old, new in m.folders:
+                for d in (old, new):
+                    signals.check()
+                    if d.exists() and not (part / "projects" / d.name).exists():
+                        shutil.copytree(d, part / "projects" / d.name, symlinks=True)
+        record = [{"from": m.src, "to": m.dst,
+                   "session_folders": [{"from": o.name, "to": n.name, "merged": n.exists()} for o, n in m.folders],
+                   "settings": [{"from": o, "to": n} for o, n in m.keys]} for m in plan.moves]
+        extra = {"githubRepoPaths": [{"repo": r, "from": o, "to": n} for r, o, n in plan.repo_paths],
+                 "history_entries": plan.history}
+        at = dt.datetime.now(dt.timezone.utc).isoformat()
+        (part / "moves.json").write_text(json.dumps({"at": at, "moves": record, **extra}, indent=2) + "\n")
+        signals.check()
+        os.rename(part, dest)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    return dest
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    """Replace the file at path (through a symlink, if it is one) in one step, keeping its mode."""
+    real = Path(os.path.realpath(path))
+    mode = real.stat().st_mode & 0o777 if real.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix="." + real.name + ".")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, real)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def write_config(plan: Plan) -> None:
+    """Re-read ~/.claude.json (a running session may have saved since) and write it with the paths moved."""
+    if not plan.env.config.exists():
+        return
+    data = encode_config(updated_config(load_config(plan.env), plan.renames()))
+    write_atomic(plan.env.config, data)
+
+
+def write_history(plan: Plan) -> int:
+    """Rewrite moved projects in the prompt history, keeping lines other sessions append meanwhile."""
+    path = Path(os.path.realpath(plan.env.history))
+    if not path.exists():
+        return 0
+    raw = path.read_bytes()
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", raw.decode("utf-8", errors="surrogateescape"))
+    changes = history_line_changes(lines, plan.renames())
+    if not changes:
+        return 0
+    for i, line in changes.items():
+        lines[i] = line
+    data = "".join(lines).encode("utf-8", errors="surrogateescape")
+    with open(path, "rb") as f:  # anything appended since the read goes on the end
+        f.seek(len(raw))
+        data += f.read()
+    write_atomic(path, data)
+    return len(changes)
+
+
+def apply(plan: Plan, signals: Signals) -> None:
+    """Move everything, then write ~/.claude.json. Writing it is the commit: a failure or signal
+    before then undoes every change; after it, the move is complete."""
+    j = Journal(signals)
+    try:
+        for m in plan.moves:
+            makedirs(j, os.path.dirname(m.dst))
+            if os.path.lexists(m.dst):  # e.g. created since the plan was checked
+                raise Failed("%s exists now" % m.dst)
+            j.rename(m.src, m.dst)
+            for old, new in m.folders:
+                merge_tree(j, old, new)
+        signals.check()
+        write_config(plan)
+    except BaseException as e:
+        why = str(e) or type(e).__name__
+        code = getattr(e, "code", 130 if isinstance(e, KeyboardInterrupt) else 1)
+        stuck = j.undo()
+        if stuck:
+            raise Failed("stopped (%s). These changes could NOT be undone:\n  %s"
+                         % (why, "\n  ".join(stuck)), code, stuck=stuck)
+        raise Failed("stopped (%s), and every change was undone" % why, code, undone=True)
+
+
+# --- output --------------------------------------------------------------------
+
+def tilde(path, home: Path) -> str:
+    """path shortened to ~/..., also when home is reached through a symlink."""
+    s = str(path)
+    for h in dict.fromkeys((str(home), true_path(str(home)))):
+        if is_within(s, h):
+            return "~" + s[len(h):]
+    return s
+
+
+def describe(plan: Plan) -> str:
+    env, lines = plan.env, []
+    will = "to update"
+    for m in plan.moves:
+        lines.append("%s -> %s" % (tilde(m.src, env.home), tilde(m.dst, env.home)))
+        for old, new in m.folders:
+            n = len(list(old.glob("*.jsonl")))
+            mem = len(list(old.glob("memory/**/*.md")))
+            how = "merge into" if new.exists() else "->"
+            lines.append("    sessions  %s %s %s  (%d session(s), %d memory file(s))" % (old.name, how, new.name, n, mem))
+        for old, new in m.keys:
+            lines.append("    settings  %s -> %s" % (tilde(old, env.home), tilde(new, env.home)))
+        if not m.folders and not m.keys:
+            lines.append("    (no Claude Code data)")
+        for p in m.problems:
+            lines.append("    PROBLEM   " + p)
+    if not plan.problems:
+        if plan.repo_paths:
+            lines.append("githubRepoPaths: %d path(s) in ~/.claude.json %s" % (len(plan.repo_paths), will))
+        if plan.history:
+            lines.append("prompt history: %d entries in ~/.claude/history.jsonl %s" % (plan.history, will))
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None, home: Optional[Path] = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude-mv", usage="claude-mv [--apply] SRC... DEST_DIR",
+                                 description="Move folders into DEST_DIR along with their Claude Code sessions, memory and settings.")
+    ap.add_argument("--apply", action="store_true", help="make the changes (without it: dry run)")
+    ap.add_argument("paths", nargs="+", metavar="PATH", help="the folders to move, then the folder to move them into")
+    a = ap.parse_args(argv)
+    if len(a.paths) < 2:
+        ap.error("give at least one SRC and a DEST_DIR")
+    env = Env(home or Path.home())
+
+    def say(msg: str, err: bool = False) -> None:
+        """Print, ignoring a closed pipe or terminal: the outcome on disk doesn't depend on it.
+
+        A broken stdout must not silence stderr, so each stream is tried on its own.
+        """
+        out = sys.stderr if err else sys.stdout
+        if err and sys.stdout is not None:
+            try:
+                sys.stdout.flush()  # keep stdout's lines before this one
+            except OSError:
+                pass
+        if out is None:  # the descriptor was closed (>&-)
+            return
+        try:
+            print(msg, file=out, flush=True)
+        except OSError:
+            pass
+
+    def fail(msg: str, code: int = 1) -> int:
+        say("claude-mv: " + msg, err=True)
+        return code
+
+    try:
+        plan = make_plan(env, a.paths[:-1], a.paths[-1])
+        say(describe(plan))
+        for n in plan.notes:
+            say("note: " + n)
+        for line in plan.leftovers:
+            say("check afterwards: " + line)
+    except Failed as e:
+        return fail(str(e), e.code)
+    except OSError as e:
+        return fail("%s (nothing was moved)" % e)
+    except KeyboardInterrupt:
+        return fail("interrupted (nothing was moved)", 130)
+    if plan.problems:
+        return fail("nothing changed: fix the problems above first")
+    if not a.apply:
+        say("\nDry run: nothing changed. Run again with --apply to do it.")
+        return 0
+
+    committed = False
+    try:
+        with Signals() as signals:
+            def signalled(code: int) -> int:
+                return 128 + signals.received if signals.received else code
+
+            try:
+                saved = backup(plan, signals)
+            except Interrupted as e:
+                return fail("interrupted (%s) during the backup (nothing was moved)" % e, e.code)
+            except OSError as e:
+                return fail("%s (nothing was moved)" % e, signalled(1))
+            say("\nBacked up to %s" % tilde(saved, env.home))
+            try:
+                apply(plan, signals)
+            except Failed as e:
+                msg = str(e)
+                if signals.received and e.code == 1:  # a failure, with a signal on top
+                    msg += " (%s also arrived)" % signal.Signals(signals.received).name
+                if e.undone:  # nothing changed, so the backup records a move that never happened
+                    msg += "; " + remove_backup(saved, env.home)
+                elif e.stuck:  # half undone: keep the backup, but not as a record of a completed move
+                    msg += "\n" + keep_failed_backup(saved, e.stuck, env.home)
+                return fail(msg, signalled(e.code))
+            committed = True  # from here on the move is complete, whatever arrives
+            try:
+                n = write_history(plan)
+                if n:
+                    say("Updated %d prompt history entries." % n)
+            except (OSError, ValueError) as e:
+                say("note: prompt history not updated (%s); everything else is done" % e)
+            say("Done.")
+            if signals.received:
+                return fail("%s arrived while the move was being finished; it was completed first"
+                            % signal.Signals(signals.received).name, 128 + signals.received)
+            return 0
+    except KeyboardInterrupt:  # outside the time signals are held back
+        if committed:
+            return fail("interrupted after the move was complete", 130)
+        return fail("interrupted (nothing was moved)", 130)
+
+
+def remove_backup(saved: Path, home: Path) -> str:
+    """Remove an undone run's backup; its moves.json first, so later runs never read it as a move."""
+    try:
+        (saved / "moves.json").unlink()
+    except OSError:
+        pass
+    shutil.rmtree(saved, ignore_errors=True)
+    if not saved.exists():
+        return "its backup was removed"
+    return "its backup could not be fully removed: delete %s by hand" % tilde(saved, home)
+
+
+def keep_failed_backup(saved: Path, stuck: List[str], home: Path) -> str:
+    """Stop later runs reading the backup's moves.json as a completed move, and record what is stuck.
+
+    The rename comes first: it needs no free space, and a full disk is the likeliest reason to be here.
+    """
+    try:
+        os.rename(saved / "moves.json", saved / "moves.undo-failed.json")
+        kept = "The backup is kept at %s, its record renamed to moves.undo-failed.json" % tilde(saved, home)
+    except OSError:
+        kept = "The backup is kept at %s" % tilde(saved, home)
+    try:
+        (saved / "UNDO-FAILED.txt").write_text("These changes could NOT be undone:\n" + "\n".join(stuck) + "\n")
+        return kept + "; the list above is also in UNDO-FAILED.txt there."
+    except OSError:
+        return kept + "."
+
+
+def run() -> None:
+    """Entry point. A held-back signal ends the process by that signal, once the work is safe, so a
+    shell script or loop that ran claude-mv stops too (bash only stops if its child died by Ctrl-C)."""
+    ignored = {sig for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(sig) is signal.SIG_IGN}
+    code = main()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except OSError:  # a closed pipe: don't let the exit flush turn into a traceback or status 120
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sig = code - 128
+    if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) and sig not in ignored:
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    run()
