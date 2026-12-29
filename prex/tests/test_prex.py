@@ -195,6 +195,79 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(sorted(files), ["lib/more.proschi", "lib/types.proschi"])
 
 
+class VersionTests(unittest.TestCase):
+    def fold(self, *specs):
+        """specs: (path, mtime). Returns {card path: [(label, version path, newer)]}."""
+        items = [(p, {"mtime": m}) for p, m in specs]
+        return {f: [(label, v, newer) for label, v, _, newer in vs] for f, _, vs in prex.fold_versions(items)}
+
+    def test_same_folder(self):
+        self.assertEqual(self.fold(("/r/a.proschi", 2), ("/r/a.old.proschi", 1)),
+                         {"/r/a.proschi": [("old", "/r/a.old.proschi", False)]})
+
+    def test_other_folder(self):
+        got = self.fold(("/r/public/a.proschi", 2), ("/r/internal/a.pre-final.proschi", 1))
+        self.assertEqual(got, {"/r/public/a.proschi": [("pre-final", "/r/internal/a.pre-final.proschi", False)]})
+
+    def test_dotted_main_name(self):
+        got = self.fold(("/r/my.service.proschi", 2), ("/r/my.service.old.proschi", 1))
+        self.assertEqual(got, {"/r/my.service.proschi": [("old", "/r/my.service.old.proschi", False)]})
+
+    def test_dotted_label(self):
+        got = self.fold(("/r/a.proschi", 2), ("/r/a.pre.review1.proschi", 1))
+        self.assertEqual(got, {"/r/a.proschi": [("pre.review1", "/r/a.pre.review1.proschi", False)]})
+
+    def test_version_of_a_version_reaches_the_card(self):
+        got = self.fold(("/r/a.proschi", 3), ("/r/a.v1.proschi", 2), ("/r/a.v1.x.proschi", 1))
+        self.assertEqual(got, {"/r/a.proschi": [("v1", "/r/a.v1.proschi", False), ("v1.x", "/r/a.v1.x.proschi", False)]})
+
+    def test_orphan_stays_a_card(self):
+        self.assertEqual(self.fold(("/r/b.v1.proschi", 1)), {"/r/b.v1.proschi": []})
+
+    def test_dotfiles_are_left_alone(self):
+        got = self.fold(("/r/.foo.proschi", 1), ("/r/x/.proschi", 1), ("/r/.foo.old.proschi", 1))
+        self.assertEqual(got, {"/r/.foo.proschi": [], "/r/x/.proschi": [], "/r/.foo.old.proschi": []})
+
+    def test_empty_name_parts_are_not_versions(self):
+        got = self.fold(("/r/a.proschi", 2), ("/r/a..proschi", 1), ("/r/a..b.proschi", 1))
+        self.assertEqual(got, {"/r/a.proschi": [], "/r/a..proschi": [], "/r/a..b.proschi": []})
+
+    def test_ambiguous_base(self):
+        got = self.fold(("/r/x/a.proschi", 3), ("/r/y/a.proschi", 3), ("/r/z/a.old.proschi", 1))
+        self.assertEqual(got, {"/r/x/a.proschi": [], "/r/y/a.proschi": [], "/r/z/a.old.proschi": []})
+        got = self.fold(("/r/x/a.proschi", 3), ("/r/y/a.proschi", 3), ("/r/y/a.old.proschi", 1))
+        self.assertEqual(got, {"/r/x/a.proschi": [], "/r/y/a.proschi": [("old", "/r/y/a.old.proschi", False)]})
+
+    def test_newer_version_is_flagged_and_sorted_first(self):
+        got = self.fold(("/r/a.proschi", 2), ("/r/a.v1.proschi", 1), ("/r/a.v3.proschi", 3))
+        self.assertEqual(got, {"/r/a.proschi": [("v3", "/r/a.v3.proschi", True), ("v1", "/r/a.v1.proschi", False)]})
+
+    def test_page_folds_and_orders_groups_by_cards(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            old_main = write(os.path.join(t, "one", "a.proschi"), 'title "Alpha"\n')
+            snap = write(os.path.join(t, "one", "old", "a.pre-final.proschi"), 'title "Alpha"\n')
+            other = write(os.path.join(t, "two", "b.proschi"), 'title "Bravo"\n')
+            os.utime(old_main, (100, 100))
+            os.utime(other, (200, 200))
+            os.utime(snap, (300, 300))
+            body = prex.page(cfg_for([os.path.join(t, "one"), os.path.join(t, "two")]), (), False)
+        self.assertEqual(body.count('class="row"'), 2)
+        self.assertIn("1 other version", body)
+        self.assertIn("old/a.pre-final.proschi", body)
+        self.assertIn("plus</span> 1 other version", body)
+        self.assertLess(body.index("Bravo"), body.index("Alpha"))
+
+    def test_page_escapes_version_labels(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            write(os.path.join(t, "a.proschi"), 'title "A"\n')
+            write(os.path.join(t, "a.<img src=x onerror=1>.proschi"), 'title "A"\n')
+            body = prex.page(cfg_for([t]), (), False)
+        self.assertIn("&lt;img src=x onerror=1&gt;", body)
+        self.assertNotIn("<img src=x", body)
+
+
 class ServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -48,6 +48,17 @@ The first run creates `~/.config/prex/config` from `config.example`:
 - **Pictures:** `proschi render` draws them on first view, and they're cached in `~/.cache/prex`.
 - **Opening a diagram:** a click builds a viewer link containing the diagram and every file it pulls in (`system … from` and `import`), then redirects to the viewer on the same server.
 
+### Versions
+
+If you keep earlier copies of a diagram, name them `<name>.<label>.proschi`, for example `checkout.pre-review1.proschi` next to `checkout.proschi`. prex shows them under the main diagram's card as "N other versions" instead of as separate cards.
+
+- **Where copies can live:** in any folder of the same repo, or the same scanned folder if there's no repo.
+- **Several files with the same name:** if there's more than one `<name>.proschi`, a copy goes with the one in its own folder. If none is there, it gets its own card.
+- **Labels:** a label may contain dots, and names that already have dots work (`my.service.old.proschi` folds under `my.service.proschi`).
+- **Copies newer than the main file:** these are marked "newer".
+- **Searching:** finds copies by label or path, and opens the list when a copy is what matched.
+- **Git-ignored folders:** copies in them only appear with `prex --all`.
+
 Only `.proschi` files inside folders prex scans can be opened. Requests addressed to any other hostname are refused, which blocks DNS rebinding.
 
 ## Limitations

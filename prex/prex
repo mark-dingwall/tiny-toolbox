@@ -398,6 +398,50 @@ def ago(ts):
     return "just now"
 
 
+def fold_versions(items):
+    """Fold `name.<label>.proschi` under `name.proschi` from the same group.
+
+    items: [(path, details)]. Returns [(path, details, versions)] for each card, in input order,
+    with versions = [(label, path, details, newer_than_card)], newest first. The longest
+    matching prefix wins, so dotted names work. A version whose name matches several cards
+    goes to the one in its own folder, or stays a card if none is there.
+    """
+    stem = lambda f: os.path.basename(f)[:-len(".proschi")]
+    by_stem = {}
+    for f, _ in items:
+        if not os.path.basename(f).startswith("."):
+            by_stem.setdefault(stem(f), []).append(f)
+    parent = {}
+    for f, _ in items:
+        parts = stem(f).split(".")
+        if "" in parts:  # .hidden, a..b, a.: not a name.label pair
+            continue
+        for i in range(len(parts) - 1, 0, -1):
+            bases = by_stem.get(".".join(parts[:i]), [])
+            here = [b for b in bases if os.path.dirname(b) == os.path.dirname(f)]
+            base = here[0] if here else bases[0] if len(bases) == 1 else None
+            if base:
+                parent[f] = (base, ".".join(parts[i:]))
+                break
+            if bases:
+                break
+    for f in list(parent):  # a.v1.x -> a.v1 -> a: attach to the card at the end of the chain
+        root, seen = parent[f][0], {f}
+        while root in parent and root not in seen:
+            seen.add(root)
+            root = parent[root][0]
+        parent[f] = (root, stem(f)[len(stem(root)) + 1:])
+    info, children = dict(items), {}
+    for v, (base, label) in parent.items():
+        children.setdefault(base, []).append((label, v, info[v]))
+    cards = []
+    for f, d in items:
+        if f not in parent:
+            vs = sorted(children.get(f, []), key=lambda x: -x[2]["mtime"])
+            cards.append((f, d, [(label, v, vd, vd["mtime"] > d["mtime"]) for label, v, vd in vs]))
+    return cards
+
+
 def page(cfg, added, show_all):
     files, skipped, roots = scan(cfg, added, show_all)
     checks = check_all(files)
@@ -408,13 +452,14 @@ def page(cfg, added, show_all):
         d = details(f)
         repo = git_root(f) or next((r for r in roots if under(f, r)), os.path.dirname(f))
         groups.setdefault(repo, []).append((f, d))
-    order = sorted(groups, key=lambda r: -max(d["mtime"] for _, d in groups[r]))
+    groups = {r: sorted(fold_versions(items), key=lambda x: -x[1]["mtime"]) for r, items in groups.items()}
+    order = sorted(groups, key=lambda r: -max(d["mtime"] for _, d, _ in groups[r]))
+    n_versions = sum(len(vs) for cards in groups.values() for _, _, vs in cards)
 
     rows_html = []
     for repo in order:
-        items = sorted(groups[repo], key=lambda x: -x[1]["mtime"])
         rows = []
-        for f, d in items:
+        for f, d, versions in groups[repo]:
             rel = os.path.relpath(f, repo)
             title = d["title"] or os.path.basename(f)[:-8]
             ucs = d["usecases"]
@@ -440,9 +485,25 @@ def page(cfg, added, show_all):
             fq = "file=" + urllib.parse.quote(f) + q
             thumb = (f'<img src="/thumb?{e(fq)}" alt="" loading="lazy" onload="this.parentNode.classList.add(&quot;loaded&quot;)" onerror="this.remove()">'
                      if cfg["thumbnails"] else "")
-            search = " ".join([title, d["summary"], rel, short(repo)] + ucs).lower()
+            own = " ".join([title, d["summary"], rel, short(repo)] + ucs).lower()
+            vers = ""
+            if versions:
+                items = []
+                for label, v, vd, newer in versions:
+                    vrel = os.path.relpath(v, repo)
+                    vq = "file=" + urllib.parse.quote(v) + q
+                    stamp = time.strftime('%d %b %Y, %H:%M', time.localtime(vd['mtime']))
+                    items.append(
+                        f'<li><a href="/open?{e(vq)}" target="_blank" rel="noopener"><b>{e(label)}</b> <code>{e(vrel)}</code></a>'
+                        f' <span title="{e(stamp)}">{ago(vd["mtime"])}</span>'
+                        f'{" <em>newer</em>" if newer else ""}'
+                        f' <button class="copy" type="button" data-path="{e(v)}" aria-label="Copy path of {e(label)} version">Copy path</button></li>')
+                k = len(versions)
+                vers = (f'<details class="vers"><summary>{k} other version{"s" * (k != 1)}</summary>'
+                        f'<ul>{"".join(items)}</ul></details>')
+            search = " ".join([own] + [f"{label} {os.path.relpath(v, repo)}" for label, v, _, _ in versions]).lower()
             rows.append(f"""
-<li class="row" data-s="{e(search)}">
+<li class="row" data-s="{e(search)}" data-own="{e(own)}">
  <a class="main" href="/open?{e(fq)}" target="_blank" rel="noopener">
   <span class="thumb">{thumb}<span class="ph">≈ {d['nodes']} nodes</span></span>
   <span class="text">
@@ -456,14 +517,17 @@ def page(cfg, added, show_all):
   <span class="st {cls}" title="{e(msg or status)}">{status}</span>
  </a>
  <button class="copy" type="button" data-path="{e(f)}" aria-label="Copy path of {e(title)}">Copy path</button>
+ {vers}
 </li>""")
         rows_html.append(f"""
 <section class="grp"><h2>{e(os.path.basename(repo))} <span>{e(short(repo))}</span></h2>
 <ul>{''.join(rows)}</ul></section>""")
 
     where = ", ".join(short(r) for r in roots) or "no folders"
-    n = len(files)
+    n = len(files) - n_versions
     count = f"{n} diagram{'s' * (n != 1)} in {e(where)}"
+    if n_versions:
+        count += f' <span class="sep">plus</span> {n_versions} other version{"s" * (n_versions != 1)}'
     if skipped:
         excl = ", ".join(short(p) for p in cfg["exclude_paths"]) + (", git-ignored files" if cfg["gitignore"] else "")
         count += f' <span class="sep">and</span> <a href="/?all=1{e(q)}" title="Skipped: {e(excl)}">{skipped} skipped (show all)</a>'
@@ -504,7 +568,14 @@ main{padding:0 max(16px,5vw) 48px}
 .grp h2{font:600 15px 'Roboto Slab',serif;margin:0;padding:22px 12px 8px;background:var(--band);border-bottom:1px solid var(--rule)}
 .grp h2 span{font:400 13px 'Nunito Sans',sans-serif;color:var(--soft);margin-left:8px}
 ul{list-style:none;margin:0;padding:0}
-.row{display:flex;align-items:stretch;border-bottom:1px solid var(--rule)}
+.row{display:flex;flex-wrap:wrap;align-items:stretch;border-bottom:1px solid var(--rule)}
+.vers{flex-basis:100%;margin:-6px 12px 12px 210px;font-size:13px;color:var(--soft)}
+.vers summary{cursor:pointer;width:max-content}
+.vers li{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:4px 0}
+.vers a{color:inherit;text-decoration:none}.vers a:hover b{text-decoration:underline}
+.vers b{font-weight:600;color:var(--ink)}
+.vers em{font-style:normal;font-weight:600;color:var(--badt)}
+.vers .copy{margin:0;padding:2px 8px}
 .main{flex:1;display:grid;grid-template-columns:168px minmax(0,1fr) auto;gap:18px;padding:14px 12px;color:inherit;text-decoration:none;min-width:0}
 .main:hover .t{text-decoration:underline;text-underline-offset:3px}
 .main:focus-visible,.copy:focus-visible{outline:3px solid var(--fresh);outline-offset:-3px}
@@ -529,7 +600,7 @@ code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);over
 .copy.done{color:var(--okt);border-color:var(--fresh);transition:none}
 .row.hidden,.grp.hidden{display:none}
 .empty{max-width:1080px;margin:32px auto;color:var(--soft)}
-@media (max-width:640px){.main{grid-template-columns:1fr}.thumb{width:100%;height:150px}.st{justify-self:start}.row{flex-direction:column}.copy{align-self:flex-start;margin:0 12px 12px}}
+@media (max-width:640px){.main{grid-template-columns:1fr}.thumb{width:100%;height:150px}.st{justify-self:start}.row{flex-direction:column}.copy{align-self:flex-start;margin:0 12px 12px}.vers{margin:0 12px 12px}.vers .copy{margin:0}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head>
 <body>
@@ -545,7 +616,11 @@ code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);over
 const q=document.getElementById('q'),rows=[...document.querySelectorAll('.row')];
 const match=document.getElementById('match');
 function filter(){const t=q.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);
- rows.forEach(r=>r.classList.toggle('hidden',!t.every(w=>r.dataset.s.includes(w))));
+ rows.forEach(r=>{const hit=t.every(w=>r.dataset.s.includes(w));r.classList.toggle('hidden',!hit);
+  const d=r.querySelector('.vers');if(!d)return;
+  const want=t.length&&hit&&!t.every(w=>r.dataset.own.includes(w));
+  if(want&&!d.open){d.open=true;d.dataset.auto=1}
+  else if(!want&&d.dataset.auto){d.open=false;delete d.dataset.auto}});
  document.querySelectorAll('.grp').forEach(g=>g.classList.toggle('hidden',!g.querySelector('.row:not(.hidden)')));
  const n=rows.filter(r=>!r.classList.contains('hidden')).length;
  match.textContent=!t.length?'':n?`${n} of ${rows.length} match`:`No diagrams match “${q.value.trim()}”.`;}
