@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""cccp: copy-convert-claude-prompts.
+
+Rebuilds every Claude Code transcript in ~/.claude/projects as readable
+markdown in ~/Documents/claude-transcripts/, for Claude desktop (voice mode)
+to read. The previous build moves to .old/<its build time>/.
+
+    cccp              rebuild everything
+    cccp --cull N     delete .old/* except the N newest
+
+One script, Python 3.9+, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+HOME = Path.home()
+SRC = HOME / ".claude" / "projects"
+DST = HOME / "Documents" / "claude-transcripts"
+TS_FMT = "%Y-%m-%dT%H-%M-%S"
+
+REJECTED = "The user doesn't want to proceed with this tool use."
+APPROVED = "User has approved your plan"
+INTERIM = ("This agent has not reported yet", "This agent's report was delivered to you as a message")
+HARNESS_LINE = "[harness: subagent output matched"
+WRAPPER_RE = re.compile(
+    r"<(system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|"
+    r"command-name|command-message|command-args)>.*?</\1>",
+    re.S,
+)
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # terminal colour codes in command output
+COMMAND_START = re.compile(r"\s*<command-(name|message|args)>")  # a record that *is* a slash command
+PATH_KEYS = ("file_path", "notebook_path")
+ARG_KEYS = ("description", "command", "pattern", "query", "url", "prompt", "skill", "plan", "message")
+TOOL_LINE_MAX = 120
+COMMAND_MAX = 200
+COLLAPSE_AFTER = 3
+OUTPUT_LINES = 20
+
+
+# --- small helpers -----------------------------------------------------------
+
+def load_jsonl(path: Path) -> List[dict]:
+    """Records of a JSONL file. Lines that don't parse (e.g. a half-written last line) are skipped."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def load_json(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def parse_ts(value: Any) -> Optional[dt.datetime]:
+    """ISO timestamp (with trailing Z) as a local-time datetime. Python 3.9 can't parse 'Z' itself."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return None
+
+
+SLUG_MAX = 200
+
+
+def slugify(path: str) -> str:
+    """How Claude Code names a project folder: every non-alphanumeric character becomes '-'.
+
+    Claude Code does this in JavaScript, per UTF-16 unit, so a character beyond U+FFFF (an emoji) gives
+    '--'. A slug over 200 characters is cut to 200 and given '-' plus a hash of the path (checked against
+    Claude Code 2.1.346; the same rules as kram/claude-mv).
+    """
+    slug = re.sub(r"[^a-zA-Z0-9]", lambda m: "--" if ord(m.group()) > 0xFFFF else "-", path)
+    if len(slug) <= SLUG_MAX:
+        return slug
+    return slug[:SLUG_MAX] + "-" + base36(abs(js_string_hash(path)))
+
+
+def js_string_hash(text: str) -> int:
+    """JavaScript's classic string hash (h = h*31 + code unit, as a signed 32-bit int), over UTF-16 code units."""
+    h = 0
+    data = text.encode("utf-16-le", errors="surrogatepass")
+    for i in range(0, len(data), 2):
+        h = (h * 31 + int.from_bytes(data[i:i + 2], "little")) & 0xFFFFFFFF
+    return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def base36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+        if not n:
+            return out
+
+
+def out_name(path: str, home: Path) -> str:
+    """Output folder name for a project path: relative to home, '/' -> '-'."""
+    p = Path(path)
+    if p == home:
+        return "home"
+    try:
+        rel = p.relative_to(home)
+        return str(rel).replace("/", "-")
+    except ValueError:
+        return "root-" + str(p).strip("/").replace("/", "-")
+
+
+def safe_name(text: str, limit: int = 60) -> str:
+    text = re.sub(r"[/\\:*?\"<>|\x00-\x1f]", "-", text)
+    text = re.sub(r"\s+", " ", text).strip(" .-")
+    if len(text) > limit:
+        text = text[:limit].rstrip(" .-") + "…"
+    return text or "untitled"
+
+
+def one_line(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def clean(text: str) -> str:
+    return WRAPPER_RE.sub("", text).strip()
+
+
+def strip_harness(text: str) -> str:
+    lines = text.strip().splitlines()
+    if lines and lines[0].startswith(HARNESS_LINE):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def demote(text: str) -> str:
+    """Turn #, ## and ### headings (outside code fences) into ####, so ## Me / ## Claude stay the only turn markers."""
+    out, fenced = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            line = re.sub(r"^#{1,3}(\s+\S)", r"####\1", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def workflow_body(wf: dict) -> Optional[str]:
+    res = wf.get("result")
+    if res is None:
+        return None
+    return demote(res if isinstance(res, str) else render_value(res))
+
+
+def tag(text: str, name: str) -> Optional[str]:
+    m = re.search(r"<%s>(.*?)</%s>" % (name, name), text, re.S)
+    return m.group(1) if m else None
+
+
+def blocks_of(content: Any) -> List[dict]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    return []
+
+
+def result_text(block: dict) -> str:
+    """Text of a tool_result block, whose content is a string or a list of blocks."""
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in blocks_of(content) if b.get("type") == "text")
+
+
+def fence(text: str, max_lines: int = OUTPUT_LINES) -> str:
+    lines = text.rstrip().splitlines()
+    more = len(lines) - max_lines
+    if more > 0:
+        lines = lines[:max_lines] + ["… (%d more lines)" % more]
+    body = "\n".join(lines).replace("```", "``​`")
+    return "```\n%s\n```" % body
+
+
+def md_link(label: str, rel: str) -> str:
+    return "[%s](<%s>)" % (label.replace("[", "(").replace("]", ")"), rel)
+
+
+def render_value(value: Any, depth: int = 0) -> str:
+    """A JSON value (e.g. a workflow result) as readable markdown."""
+    pad = "  " * depth
+    if isinstance(value, dict):
+        out = []
+        for k, v in value.items():
+            if isinstance(v, str) and "\n" in v:
+                out.append("%s- **%s:**\n\n%s\n" % (pad, k, v.strip()))
+            elif isinstance(v, (dict, list)) and v:
+                out.append("%s- **%s:**\n%s" % (pad, k, render_value(v, depth + 1)))
+            else:
+                out.append("%s- **%s:** %s" % (pad, k, v))
+        return "\n".join(out)
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            if isinstance(v, (dict, list)):
+                out.append("%s-\n%s" % (pad, render_value(v, depth + 1)))
+            else:
+                out.append("%s- %s" % (pad, v))
+        return "\n".join(out)
+    return "%s%s" % (pad, value)
+
+
+# --- the conversation as a list of items -------------------------------------
+# Item kinds: me (starts a "## Me" section), me_extra (more of the same Me
+# section), claude (assistant text), tool (one terse line, collapsible),
+# note (a "> ..." line), block (a multi-line block such as a plan or report).
+
+class Item:
+    __slots__ = ("kind", "text", "ts", "tool")
+
+    def __init__(self, kind: str, text: str, ts: Optional[dt.datetime] = None, tool: str = ""):
+        self.kind, self.text, self.ts, self.tool = kind, text, ts, tool
+
+
+def code_span(text: str) -> str:
+    return "`` %s ``" % text if "`" in text else "`%s`" % text
+
+
+def tool_summary(name: str, inp: dict, cwd: str) -> Tuple[str, str]:
+    """(label, detail) for a tool line. A shell command is both: its description, then the command itself."""
+    command = inp.get("command")
+    if isinstance(command, str) and command.strip():
+        cmd = code_span(one_line(command, COMMAND_MAX))
+        desc = inp.get("description")
+        if isinstance(desc, str) and desc.strip():
+            return one_line(desc, TOOL_LINE_MAX), cmd
+        return cmd, ""
+    return one_line(tool_arg(name, inp, cwd), TOOL_LINE_MAX), ""
+
+
+def tool_arg(name: str, inp: dict, cwd: str) -> str:
+    for key in PATH_KEYS:
+        if isinstance(inp.get(key), str):
+            path = inp[key]
+            if cwd and path.startswith(cwd.rstrip("/") + "/"):
+                path = path[len(cwd.rstrip("/")) + 1:]
+            return path
+    for key in ARG_KEYS:
+        if isinstance(inp.get(key), str) and inp[key].strip():
+            return inp[key]
+    for v in inp.values():
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+class Conversation:
+    """Turns the records of one transcript into Items."""
+
+    def __init__(self, records: List[dict], agent_mode: bool = False,
+                 workflows: Optional[Dict[str, dict]] = None, agent_desc: Optional[Dict[str, str]] = None):
+        self.records = records
+        self.agent_mode = agent_mode
+        self.workflows = workflows or {}          # taskId -> workflow info
+        self.items: List[Item] = []
+        self.results: Dict[str, Tuple[dict, Any]] = {}   # tool_use_id -> (tool_result block, toolUseResult)
+        self.uses: Dict[str, dict] = {}                  # tool_use_id -> tool_use block
+        self.agent_desc: Dict[str, str] = dict(agent_desc or {})  # agentId -> description
+        self.reports_shown: set = set()                  # (agentId, text) already rendered
+        self.peer_reported: set = set()                  # agentIds with a peer/foreground hand-back
+        self.last_notification: Dict[str, int] = {}      # task id -> index of last usable notification
+        self.workflow_shown: set = set()
+        self.first_prompt = ""   # first real message, for titles and the index
+        self.first_any = ""      # first message of any kind, e.g. a lone /clear
+        self.agent_prompt_done = False
+        self._prepass()
+
+    # pre-pass: map ids so reports can be labelled and deduplicated
+    def _prepass(self) -> None:
+        for i, rec in enumerate(self.records):
+            msg = rec.get("message") or {}
+            if rec.get("type") == "assistant":
+                for b in blocks_of(msg.get("content")):
+                    if b.get("type") == "tool_use" and b.get("id"):
+                        self.uses[b["id"]] = b
+            elif rec.get("type") == "user":
+                tur = rec.get("toolUseResult")
+                for b in blocks_of(msg.get("content")):
+                    if b.get("type") == "tool_result" and b.get("tool_use_id"):
+                        self.results[b["tool_use_id"]] = (b, tur)
+                        if isinstance(tur, dict) and tur.get("agentId"):
+                            use = self.uses.get(b["tool_use_id"], {})
+                            desc = tur.get("description") or (use.get("input") or {}).get("description")
+                            self.agent_desc[tur["agentId"]] = desc or tur["agentId"]
+                            hb = tur.get("handbackReport")
+                            if isinstance(hb, dict) and hb.get("text"):
+                                self.peer_reported.add(tur["agentId"])
+            origin = self._origin(rec)
+            if origin.get("kind") == "peer" and origin.get("handbackReportText"):
+                self.peer_reported.add(origin.get("from") or origin.get("senderTaskId"))
+            if origin.get("kind") == "task-notification" and rec.get("type") == "user":
+                for tid, _res, _ in self._notifications(self._text_of(rec)):
+                    if tid:
+                        self.last_notification[tid] = i
+
+    @staticmethod
+    def _origin(rec: dict) -> dict:
+        if rec.get("type") == "attachment":
+            att = rec.get("attachment") or {}
+            return att.get("origin") or {} if att.get("type") == "queued_command" else {}
+        o = rec.get("origin")
+        return o if isinstance(o, dict) else {}
+
+    @staticmethod
+    def _text_of(rec: dict) -> str:
+        content = (rec.get("message") or {}).get("content")
+        return "\n".join(b.get("text", "") for b in blocks_of(content) if b.get("type") == "text")
+
+    @staticmethod
+    def _notifications(text: str) -> List[Tuple[Optional[str], Optional[str], str]]:
+        """(task id, usable result or None, summary) for each <task-notification> in text."""
+        out = []
+        for body in re.findall(r"<task-notification>(.*?)</task-notification>", text, re.S):
+            tid = (tag(body, "task-id") or "").strip() or None
+            res = tag(body, "result")
+            res = res.strip() if res else None
+            if res and res.startswith(INTERIM):
+                res = None
+            summary = (tag(body, "summary") or "").strip() or one_line(clean(body), 100)
+            out.append((tid, res, summary))
+        return out
+
+    def add(self, kind: str, text: str, ts=None, tool: str = "") -> None:
+        if text and text.strip():
+            self.items.append(Item(kind, text.strip(), ts, tool))
+
+    def me(self, text: str, ts) -> None:
+        text = text.strip()
+        if not text:
+            return
+        if not self.first_prompt and not text.startswith(("/", "!", "(rejected")):
+            self.first_prompt = one_line(text, 100)
+        self.first_any = self.first_any or one_line(text, 100)
+        self.add("me", demote(text), ts)
+
+    def report(self, label: str, aid: str, text: str, ts=None) -> None:
+        """A subagent's report, once per (agent, text): the same hand-back can arrive by two routes."""
+        text = strip_harness(text)
+        key = (aid, text)
+        if aid and key in self.reports_shown:
+            return
+        self.reports_shown.add(key)
+        self.add("block", "### Report: %s\n\n%s" % (label, demote(text)), ts)
+
+    def build(self) -> List[Item]:
+        for i, rec in enumerate(self.records):
+            ts = parse_ts(rec.get("timestamp"))
+            t = rec.get("type")
+            if t == "assistant":
+                self._assistant(rec, ts)
+            elif t == "user":
+                self._user(i, rec, ts)
+            elif t == "attachment":
+                self._attachment(rec, ts)
+            elif t == "system" and rec.get("subtype") == "compact_boundary":
+                self.add("note", "---\n*(context compacted)*")
+            elif t == "system" and rec.get("subtype") == "local_command":
+                self._no_origin(str(rec.get("content") or ""), 0, ts)  # some slash commands are stored here
+        return self.items
+
+    # assistant records: text and tool calls
+    def _assistant(self, rec: dict, ts) -> None:
+        self.agent_prompt_done = True  # in an agent file, the prompt is everything before the first reply
+        cwd = rec.get("cwd") or ""
+        for b in blocks_of((rec.get("message") or {}).get("content")):
+            bt = b.get("type")
+            if bt == "text":
+                self.add("claude", demote(clean(b.get("text", ""))), ts)
+            elif bt == "tool_use":
+                self._tool_use(b, cwd, ts)
+
+    def _tool_use(self, b: dict, cwd: str, ts) -> None:
+        name = b.get("name") or "tool"
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        res, tur = self.results.get(b.get("id"), ({}, None))
+        if name == "ExitPlanMode":
+            text = result_text(res) if res else ""
+            status = "rejected" if res.get("is_error") else ("approved" if text.startswith(APPROVED) else "no answer")
+            plan = inp.get("plan") or ""
+            self.add("block", "### Plan (%s)\n\n%s" % (status, demote(plan.strip())) if plan else "> ExitPlanMode (%s)" % status)
+            return
+        if name == "AskUserQuestion":
+            return  # shown with its answers when the result arrives
+        if name == "SubagentHandback" and self.agent_mode:
+            self.add("note", "> SubagentHandback: final report (it is in the session file)")
+            return
+        if name in ("Agent", "Task"):
+            tur = tur if isinstance(tur, dict) else {}
+            desc = inp.get("description") or tur.get("description") or ""
+            kind = inp.get("subagent_type") or "agent"
+            if tur.get("status") == "async_launched":
+                how = " (background)"
+            elif isinstance(tur.get("handbackReport"), dict):
+                how = " → report below"
+            else:
+                how = ""
+            self.add("tool", "> %s (%s): %s%s" % (name, kind, one_line(desc, TOOL_LINE_MAX), how), ts, tool="%s\0%s" % (name, desc))
+            return
+        if name == "Workflow":
+            tur = tur if isinstance(tur, dict) else {}
+            wname = tur.get("workflowName") or "workflow"
+            summary = tur.get("summary") or ""
+            self.add("tool", "> Workflow %s: %s (background)" % (wname, one_line(summary, TOOL_LINE_MAX)), ts, tool="%s\0%s" % (name, wname))
+            tid = tur.get("taskId")
+            if tid and tid not in self.last_notification:
+                self._workflow_result(tid)
+            return
+        label, detail = tool_summary(name, inp, cwd)
+        text = "> %s%s%s" % (name, ": " + label if label else "", ": " + detail if detail else "")
+        # consecutive calls collapse only when tool and label match, so distinct commands stay visible
+        self.add("tool", text, ts, tool="%s\0%s" % (name, label))
+
+    def _workflow_result(self, tid: str, fallback: Optional[str] = None) -> bool:
+        wf = self.workflows.get(tid)
+        if tid in self.workflow_shown:
+            return True
+        body = workflow_body(wf) if wf else None
+        if body is None and fallback:
+            body = demote(fallback)
+        if body is None:
+            return False
+        name = (wf or {}).get("workflowName") or tid
+        self.add("block", "### Workflow result: %s\n\n%s" % (name, body))
+        self.workflow_shown.add(tid)
+        return True
+
+    # user records: your words, tool results, hand-backs, notifications
+    def _user(self, i: int, rec: dict, ts) -> None:
+        if rec.get("isCompactSummary"):
+            self.add("block", "<details><summary>Summary of the conversation so far (written at compaction)</summary>\n\n%s\n\n</details>"
+                     % demote(self._text_of(rec).strip()))
+            return
+        origin = self._origin(rec)
+        kind = origin.get("kind")
+        if kind == "peer":
+            self._peer(origin, ts)
+            return
+        if kind == "task-notification":
+            self._task_notification(i, self._text_of(rec))
+            return
+        content = (rec.get("message") or {}).get("content")
+        tur = rec.get("toolUseResult")
+        texts, images = [], 0
+        for b in blocks_of(content):
+            bt = b.get("type")
+            if bt == "tool_result":
+                self._tool_result(b, tur, ts)
+            elif bt == "text":
+                texts.append(b.get("text", ""))
+            elif bt == "image":
+                images += 1
+        if rec.get("isMeta") or (not texts and not images):
+            return
+        raw = "\n\n".join(texts)
+        if kind == "human" and not COMMAND_START.match(raw):
+            self.me(self._with_images(clean(raw), images), ts)
+        elif kind == "human":
+            self._no_origin(raw, images, ts)
+        elif kind is None:
+            self._no_origin(raw, images, ts)
+
+    @staticmethod
+    def _with_images(text: str, images: int) -> str:
+        if not images or "[Image #" in text:  # Claude Code already marks pasted images in the text
+            return text
+        return (text + ("\n\n" if text else "") + " ".join(["[image]"] * images)).strip()
+
+    def _no_origin(self, raw: str, images: int, ts) -> None:
+        if COMMAND_START.match(raw):
+            name = (tag(raw, "command-name") or "").strip()
+            args = (tag(raw, "command-args") or "").strip()
+            self.me(("%s %s" % (name if name.startswith("/") else "/" + name, args)).strip(), ts)
+        elif "<bash-input>" in raw:
+            self.me("!" + (tag(raw, "bash-input") or "").strip(), ts)
+        elif "<bash-stdout>" in raw or "<bash-stderr>" in raw:
+            out = ((tag(raw, "bash-stdout") or "") + "\n" + (tag(raw, "bash-stderr") or "")).strip()
+            if out:
+                self.add("me_extra", fence(out), ts)
+        elif "<local-command-stdout>" in raw:
+            out = ANSI.sub("", tag(raw, "local-command-stdout") or "").strip()
+            if out:
+                self.add("me_extra", "> output: " + one_line(out, 300), ts)
+        elif raw.strip().startswith("[Request interrupted"):
+            return
+        elif self.agent_mode and not self.agent_prompt_done:
+            self.me(self._with_images(clean(raw), images), ts)
+
+    def _tool_result(self, b: dict, tur: Any, ts) -> None:
+        use = self.uses.get(b.get("tool_use_id"), {})
+        name = use.get("name") or "tool"
+        text = result_text(b)
+        if b.get("is_error") and text.startswith(REJECTED):
+            m = re.search(r"the user said:\s*(.*)", text, re.S | re.I)
+            what = "plan" if name == "ExitPlanMode" else name
+            if m and m.group(1).strip():
+                words = m.group(1).strip()
+                words = re.split(r"\n\s*Note: The user's next message", words)[0].strip()
+                self.me("(rejected %s) %s" % (what, words), ts)
+            else:
+                self.add("note", "> %s rejected" % what, ts)
+            return
+        if name == "AskUserQuestion" and isinstance(tur, dict) and isinstance(tur.get("answers"), dict):
+            lines = ["### Questions and my answers"]
+            for q, a in tur["answers"].items():
+                lines.append("\n**Q:** %s\n\n**A:** %s" % (q.strip(), a))
+            self.add("block", "\n".join(lines), ts)
+            return
+        if name in ("Agent", "Task") and isinstance(tur, dict):
+            hb = tur.get("handbackReport")
+            if isinstance(hb, dict) and hb.get("text"):
+                desc = tur.get("description") or (use.get("input") or {}).get("description") or ""
+                self.report(desc, tur.get("agentId") or "", hb["text"], ts)
+
+    def _peer(self, origin: dict, ts) -> None:
+        aid = origin.get("from") or origin.get("senderTaskId") or ""
+        label = self.agent_desc.get(aid) or origin.get("name") or aid[:8]
+        report = origin.get("handbackReportText")
+        if report:
+            self.report(label, aid, report, ts)
+        elif origin.get("body"):
+            self.add("block", "### Message from agent %s\n\n%s" % (label, demote(strip_harness(str(origin["body"])))), ts)
+
+    def _task_notification(self, i: int, text: str) -> None:
+        for tid, res, summary in self._notifications(text):
+            if tid and tid in self.workflows:
+                if self.last_notification.get(tid) == i and self._workflow_result(tid, res):
+                    continue
+                if tid in self.workflow_shown:
+                    continue
+            elif res and tid and tid not in self.peer_reported and self.last_notification.get(tid) == i:
+                self.report(self.agent_desc.get(tid) or self._label_from_summary(summary), tid, res)
+                continue
+            elif res and not tid:
+                self.report(self._label_from_summary(summary), "", res)
+                continue
+            if not res:
+                self.add("note", "> [notification: %s]" % one_line(summary, 160))
+
+    @staticmethod
+    def _label_from_summary(summary: str) -> str:
+        m = re.match(r'Agent "(.*)" (finished|completed|failed|stopped)', summary)
+        return m.group(1) if m else summary
+
+    def _attachment(self, rec: dict, ts) -> None:
+        att = rec.get("attachment") or {}
+        if att.get("type") != "queued_command":
+            return
+        origin = att.get("origin") or {}
+        kind = origin.get("kind")
+        if kind == "human":
+            prompt = att.get("prompt")
+            if not isinstance(prompt, str):
+                prompt = "\n\n".join(b.get("text", "") for b in blocks_of(prompt) if b.get("type") == "text")
+            self.me(clean(prompt), ts)
+        elif kind == "peer":
+            self._peer(origin, ts)
+
+
+def render_items(items: List[Item], me_label: str = "Me") -> str:
+    """Items as markdown sections. Repeated runs of one tool collapse to a single line."""
+    out: List[str] = []
+    section = None
+    i = 0
+    while i < len(items):
+        it = items[i]
+        if it.kind == "me":
+            stamp = " (%s)" % it.ts.strftime("%H:%M") if it.ts else ""
+            if section != "me":
+                out.append("## %s%s" % (me_label, stamp))
+            section = "me"
+            out.append(it.text)
+            i += 1
+            continue
+        if it.kind == "me_extra":
+            out.append(it.text)
+            i += 1
+            continue
+        if section != "claude":
+            out.append("## Claude")
+            section = "claude"
+        if it.kind == "tool":
+            # consecutive tool lines form one block; identical runs of more than COLLAPSE_AFTER become one line
+            lines = []
+            while i < len(items) and items[i].kind == "tool":
+                j = i
+                while j < len(items) and items[j].kind == "tool" and items[j].tool == items[i].tool:
+                    j += 1
+                run = j - i
+                if run > COLLAPSE_AFTER:
+                    name = items[i].tool.split("\0")[0]
+                    lines.append(items[i].text.replace("> " + name, "> %s ×%d" % (name, run), 1) + " (first of %d)" % run)
+                else:
+                    lines.extend(x.text for x in items[i:j])
+                i = j
+            out.append("\n".join(lines))
+            continue
+        out.append(it.text)
+        i += 1
+    return "\n\n".join(out) + "\n"
+
+
+# --- sessions, agents, workflows ---------------------------------------------
+
+class Session:
+    def __init__(self, path: Path, home: Path):
+        self.path = path
+        self.id = path.stem
+        self.home = home
+        self.records = load_jsonl(path)
+        self.dir = path.with_suffix("")
+        times = [t for t in (parse_ts(r.get("timestamp")) for r in self.records) if t]
+        self.start = min(times) if times else None
+        self.end = max(times) if times else None
+        self.cwds = self._ordered(r.get("cwd") for r in self.records)
+        self.branches = self._ordered(r.get("gitBranch") for r in self.records if r.get("gitBranch") not in (None, "", "HEAD"))
+        self.prs = self._ordered(r.get("prUrl") for r in self.records if r.get("type") == "pr-link")
+        self.artifacts = self._ordered(
+            "%s: %s" % (r.get("title"), r.get("frameUrl")) for r in self.records
+            if r.get("type") == "frame-link" and r.get("title") and r.get("frameUrl"))
+        self.workflows = self._load_workflows()
+        self.agents = self._load_agents()
+        self.conv = Conversation(self.records, workflows={w["taskId"]: w for w in self.workflows if w.get("taskId")},
+                                 agent_desc={a["id"]: a["label"] for a in self.agents})
+        self.items = self.conv.build()
+        self.turns = sum(1 for it in self.items if it.kind == "me")
+        self.title = self._title()
+        tr = self.dir / "tool-results"
+        self.tool_results = len(list(tr.iterdir())) if tr.is_dir() else 0
+
+    @staticmethod
+    def _ordered(values: Iterable[Any]) -> List[str]:
+        seen: List[str] = []
+        for v in values:
+            if isinstance(v, str) and v and v not in seen:
+                seen.append(v)
+        return seen
+
+    def _title(self) -> str:
+        custom = None
+        for r in self.records:
+            if r.get("type") == "custom-title" and r.get("customTitle"):
+                custom = r["customTitle"]
+        data = load_json(self.dir / "custom-title.json")
+        if not custom and data and data.get("customTitle"):
+            custom = data["customTitle"]
+        if custom:
+            return custom
+        ai = None
+        for r in self.records:
+            if r.get("type") == "ai-title" and r.get("aiTitle"):
+                ai = r["aiTitle"]
+        if ai:
+            return ai
+        return one_line(self.conv.first_prompt or self.conv.first_any, 60) or "untitled"
+
+    def _load_workflows(self) -> List[dict]:
+        out = []
+        for f in sorted((self.dir / "workflows").glob("wf_*.json")):
+            data = load_json(f)
+            if data:
+                data["runId"] = data.get("runId") or f.stem
+                out.append(data)
+        return out
+
+    def _load_agents(self) -> List[dict]:
+        labels: Dict[str, Tuple[str, str]] = {}
+        for journal in sorted(self.dir.glob("subagents/workflows/*/journal.jsonl")):
+            for e in load_jsonl(journal):
+                if e.get("type") == "started" and e.get("agentId"):
+                    labels[e["agentId"]] = (e.get("label") or "", e.get("phase") or "")
+        out = []
+        for f in sorted(self.dir.glob("subagents/**/agent-*.jsonl")):
+            aid = f.stem[len("agent-"):]
+            meta = load_json(f.with_suffix(".meta.json")) or {}
+            label, phase = labels.get(aid, ("", ""))
+            out.append({
+                "id": aid, "path": f, "meta": meta, "phase": phase,
+                "workflow": f.parent.name if f.parent.parent.name == "workflows" else "",
+                "label": label or meta.get("description") or meta.get("name") or aid,
+            })
+        return out
+
+    @property
+    def stem(self) -> str:
+        day = self.start.strftime("%Y-%m-%d") if self.start else "undated"
+        return "%s %s" % (day, self.id[:8])  # stable across builds: titles change, ids and start dates don't
+
+    @staticmethod
+    def agent_file(agent: dict) -> str:
+        return "%s (%s).md" % (safe_name(agent["label"]), agent["id"][:8])
+
+    def agent_rel(self, agent: dict) -> str:
+        return "%s/agents/%s" % (self.stem, self.agent_file(agent))
+
+    def workflow_rel(self, wf: dict) -> str:
+        return "%s/workflows/%s (%s).md" % (self.stem, safe_name(wf.get("workflowName") or "workflow"), wf["runId"][3:11])
+
+    def rel_home(self, path: str) -> str:
+        try:
+            rel = Path(path).relative_to(self.home)
+            return "~/" + str(rel) if str(rel) != "." else "~"
+        except ValueError:
+            return path
+
+
+def fmt_time(t: Optional[dt.datetime]) -> str:
+    return t.strftime("%Y-%m-%d %H:%M") if t else "?"
+
+
+def render_session(s: Session, project_path: str) -> str:
+    h = ["# %s" % s.title, ""]
+    h.append("- **Project:** %s" % s.rel_home(project_path))
+    if s.cwds:
+        h.append("- **Worked in:** %s" % ", ".join(s.rel_home(c) for c in s.cwds))
+    if s.branches:
+        h.append("- **Git branches:** %s" % ", ".join(s.branches))
+    h.append("- **When:** %s to %s" % (fmt_time(s.start), fmt_time(s.end)))
+    h.append("- **Turns (my messages):** %d" % s.turns)
+    h.append("- **Session id:** %s" % s.id)
+    if s.prs:
+        h.append("- **PRs:** %s" % ", ".join(s.prs))
+    if s.artifacts:
+        h.append("- **Artifacts:** %s" % "; ".join(s.artifacts))
+    if s.workflows:
+        h.append("- **Workflows:** %s" % ", ".join(md_link(w.get("workflowName") or w["runId"], s.workflow_rel(w)) for w in s.workflows))
+    if s.agents:
+        h.append("- **Subagents (%d):** %s" % (len(s.agents), ", ".join(md_link(a["label"], s.agent_rel(a)) for a in s.agents)))
+    if s.tool_results:
+        h.append("- **Not included:** %d large tool outputs saved separately by Claude Code" % s.tool_results)
+    return "\n".join(h) + "\n\n" + render_items(s.items)
+
+
+def render_agent(s: Session, agent: dict) -> str:
+    records = load_jsonl(agent["path"])
+    conv = Conversation(records, agent_mode=True)
+    items = conv.build()
+    meta = agent["meta"]
+    h = ["# Agent: %s" % agent["label"], ""]
+    h.append("- **Session:** %s" % md_link(s.title, "../../%s.md" % s.stem))
+    if agent["phase"]:
+        h.append("- **Workflow phase:** %s" % agent["phase"])
+    h.append("- **Type:** %s" % (meta.get("agentType") or "?"))
+    if meta.get("model"):
+        h.append("- **Model:** %s" % meta["model"])
+    h.append("- **Agent id:** %s" % agent["id"])
+    return "\n".join(h) + "\n\n" + render_items(items, me_label="Prompt to this agent")
+
+
+def render_workflow(s: Session, wf: dict) -> str:
+    h = ["# Workflow: %s" % (wf.get("workflowName") or wf["runId"]), ""]
+    h.append("- **Session:** %s" % md_link(s.title, "../../%s.md" % s.stem))
+    h.append("- **Status:** %s" % (wf.get("status") or "?"))
+    h.append("- **Run id:** %s" % wf["runId"])
+    if wf.get("summary"):
+        h.append("- **Summary:** %s" % wf["summary"])
+    parts = ["\n".join(h)]
+    phases = wf.get("phases") or []
+    if phases:
+        parts.append("## Phases\n\n" + "\n".join(
+            "- **%s**%s" % (p.get("title"), ": " + p["detail"] if p.get("detail") else "") for p in phases if isinstance(p, dict)))
+    agents = [a for a in s.agents if a["workflow"] == wf["runId"]]
+    if agents:
+        parts.append("## Agents\n\n" + "\n".join(
+            "- %s%s" % (md_link(a["label"], "../agents/" + s.agent_file(a)),
+                        " (%s)" % a["phase"] if a["phase"] else "") for a in agents))
+    body = workflow_body(wf)
+    if body is not None:
+        parts.append("## Result\n\n" + body)
+    return "\n\n".join(parts) + "\n"
+
+
+# --- projects and the index --------------------------------------------------
+
+class Project:
+    def __init__(self, folder: Path, home: Path, known_paths: Optional[Dict[str, List[str]]] = None):
+        self.folder = folder
+        self.known_paths = known_paths or {}
+        sessions = [Session(p, home) for p in sorted(folder.glob("*.jsonl"))]
+        self.sessions = [s for s in sessions if s.items]  # skip sessions with nothing to read
+        self.sessions.sort(key=lambda s: (s.start or dt.datetime.min.replace(tzinfo=dt.timezone.utc)), reverse=True)
+        self.path = self._path()
+        self.name = out_name(self.path, home) if self.path else folder.name.strip("-") or "unknown"
+        self.memory = sorted((folder / "memory").glob("*.md"))
+        claude_md = Path(self.path) / "CLAUDE.md" if self.path else None
+        self.claude_md = claude_md if claude_md and claude_md.is_file() else None
+
+    def _path(self) -> str:
+        """The cwd whose slug equals the folder name; else the ~/.claude.json project whose slug does
+        (sessions keep their old cwd when a folder moves); else the first session's first cwd."""
+        oldest_first = sorted(self.sessions, key=lambda s: s.start or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
+        for s in oldest_first:
+            for c in s.cwds:
+                if slugify(c) == self.folder.name:
+                    return c
+        known = self.known_paths.get(self.folder.name, [])
+        if known:  # several keys can share a slug: prefer one that still exists
+            return next((k for k in known if os.path.isdir(k)), known[0])
+        for s in oldest_first:
+            if s.cwds:
+                return s.cwds[0]
+        return ""
+
+
+def known_project_paths(home: Path) -> Dict[str, List[str]]:
+    """Slug -> paths of every project Claude Code has settings for in ~/.claude.json."""
+    try:
+        with open(home / ".claude.json", encoding="utf-8") as f:
+            projects = json.load(f).get("projects")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out: Dict[str, List[str]] = {}
+    if isinstance(projects, dict):
+        for k in projects:
+            if isinstance(k, str):
+                out.setdefault(slugify(k), []).append(k)
+    return out
+
+
+def discover_projects(src: Path, home: Path) -> List[Project]:
+    known = known_project_paths(home)
+    projects = [Project(d, home, known) for d in sorted(src.iterdir()) if d.is_dir()] if src.is_dir() else []
+    return [p for p in projects if p.sessions or p.memory]
+
+
+HOW_TO_READ = """## How to read these files
+
+Each session file is one Claude Code conversation between me and Claude, oldest first.
+
+- **## Me (HH:MM)** is what I typed, including slash commands (`/name`) and shell commands (`!cmd`, with their output).
+  "(rejected plan) …" is my reason for turning down a plan Claude proposed.
+- **## Claude** is Claude Code's reply.
+- Lines starting with **>** are terse notes about what Claude did: tool calls (`> Bash: …`, `> Read: path`),
+  repeated calls collapsed (`> Bash ×7: …`), and notifications.
+- **### Plan**, **### Questions and my answers**, **### Report** and **### Workflow result** blocks are kept in full:
+  plans Claude proposed, questions it asked me, and the final reports of subagents and workflows it ran.
+- Session files are named by start date and session id (e.g. `2026-12-02 1a2b3c4d.md`), so the names stay the same
+  from build to build. The title is the file's first line and is listed in this index.
+- Subagent and workflow transcripts are in a folder named after the session file, linked from its header.
+- Tool output is mostly left out. Where I edited or rewound a message, both versions may appear.
+- **Ignore `.old/` and `.building-*` folders.** They hold earlier, stale builds. If you do need history,
+  read `.old/README.md` first: project folder names change when a project moves.
+"""
+
+
+def render_index(projects: List[Project], stamp: str, has_global: bool = False) -> str:
+    total = sum(len(p.sessions) for p in projects)
+    out = ["# Claude Code transcripts", "",
+           "Built %s from `~/.claude/projects`: %d projects, %d sessions." % (
+               dt.datetime.strptime(stamp, TS_FMT).strftime("%Y-%m-%d %H:%M"), len(projects), total),
+           "", HOW_TO_READ]
+    if has_global:
+        out.append("Global instructions I gave Claude Code: %s\n" % md_link("_global/CLAUDE.md", "_global/CLAUDE.md"))
+    for p in sorted(projects, key=lambda p: p.name.lower()):
+        out.append("## %s\n" % p.name)
+        out.append("Path: `%s`\n" % (p.path or "?"))
+        links = []
+        if p.claude_md:
+            links.append(md_link("CLAUDE.md", "%s/CLAUDE.md" % p.name))
+        links += [md_link("memory: " + m.stem, "%s/memory/%s" % (p.name, m.name)) for m in p.memory]
+        if links:
+            out.append("Notes: " + ", ".join(links))
+        if p.sessions:
+            out.append("\n| Date | Session | First message | Turns | PRs |\n|---|---|---|---|---|")
+            for s in p.sessions:
+                first = one_line(s.conv.first_prompt or s.conv.first_any, 100).replace("|", "\\|")
+                prs = " ".join("#" + u.rstrip("/").rsplit("/", 1)[-1] for u in s.prs)
+                out.append("| %s | %s | %s | %d | %s |" % (
+                    s.start.strftime("%Y-%m-%d") if s.start else "?",
+                    md_link(s.title.replace("|", "-"), "%s/%s.md" % (p.name, s.stem)),
+                    first, s.turns, prs))
+        out.append("")
+    return "\n".join(out)
+
+
+# --- build, rotate, cull -----------------------------------------------------
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def write_tree(src: Path, out: Path, home: Path, stamp: str) -> Tuple[int, int]:
+    projects = discover_projects(src, home)
+    names = [p.name for p in projects]
+    for p in projects:  # two folders that map to the same name keep separate outputs
+        if names.count(p.name) > 1:
+            p.name = "%s (%s)" % (p.name, p.folder.name)
+    n_files = 0
+    for p in projects:
+        base = out / p.name
+        for s in p.sessions:
+            write(base / ("%s.md" % s.stem), render_session(s, p.path))
+            n_files += 1
+            for a in s.agents:
+                write(base / s.agent_rel(a), render_agent(s, a))
+                n_files += 1
+            for wf in s.workflows:
+                write(base / s.workflow_rel(wf), render_workflow(s, wf))
+                n_files += 1
+        for m in p.memory:
+            write(base / "memory" / m.name, m.read_text(encoding="utf-8", errors="replace"))
+        if p.claude_md:
+            write(base / "CLAUDE.md", p.claude_md.read_text(encoding="utf-8", errors="replace"))
+    global_md = home / ".claude" / "CLAUDE.md"
+    if global_md.is_file():
+        write(out / "_global" / "CLAUDE.md", global_md.read_text(encoding="utf-8", errors="replace"))
+    write(out / "INDEX.md", render_index(projects, stamp, has_global=global_md.is_file()))
+    write(out / ".built-at", stamp + "\n")
+    return len(projects), n_files
+
+
+def _unique(path: Path) -> Path:
+    if not path.exists():
+        return path
+    n = 2
+    while path.with_name("%s-%d" % (path.name, n)).exists():
+        n += 1
+    return path.with_name("%s-%d" % (path.name, n))
+
+
+def _current_entries(dst: Path) -> List[Path]:
+    return sorted(e for e in dst.iterdir() if e.name != ".old" and not e.name.startswith(".building-"))
+
+
+def rotate(dst: Path, new: Path, now: dt.datetime) -> Optional[Path]:
+    """Move the current output into .old/<its build time>/, then move `new`'s contents into place."""
+    entries = _current_entries(dst)
+    old_dir = None
+    if entries:
+        stamp = None
+        built = dst / ".built-at"
+        if built.is_file():
+            stamp = built.read_text().strip() or None
+            try:
+                dt.datetime.strptime(stamp or "", TS_FMT)
+            except ValueError:
+                stamp = None
+        if not stamp:
+            # No build time (e.g. the old `cct` output): use the newest top-level mtime, so it
+            # sorts before any later build. Never later than now.
+            newest = max(e.lstat().st_mtime for e in entries)
+            when = min(dt.datetime.fromtimestamp(newest), now.replace(tzinfo=None) - dt.timedelta(seconds=1))
+            stamp = when.strftime(TS_FMT)
+        old_dir = _unique(dst / ".old" / stamp)
+    try:
+        if old_dir:
+            old_dir.mkdir(parents=True)
+        for e in entries:
+            shutil.move(str(e), str(old_dir / e.name))
+        for e in sorted(new.iterdir()):
+            shutil.move(str(e), str(dst / e.name))
+        new.rmdir()
+    except BaseException as exc:
+        print("cccp: moving files failed: %r" % exc, file=sys.stderr)
+        if old_dir:
+            print("  previous output: %s" % old_dir, file=sys.stderr)
+        print("  new output: %s (and %s)" % (new, dst), file=sys.stderr)
+        raise
+    return old_dir
+
+
+def build(src: Path = SRC, dst: Path = DST, home: Path = HOME, now: Optional[dt.datetime] = None) -> Tuple[int, int, Optional[Path]]:
+    now = now or dt.datetime.now()
+    stamp = now.strftime(TS_FMT)
+    dst.mkdir(parents=True, exist_ok=True)
+    tmp = _unique(dst / (".building-" + stamp))
+    try:
+        n_projects, n_files = write_tree(src, tmp, home, stamp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    old = rotate(dst, tmp, now)
+    return n_projects, n_files, old
+
+
+def cull(dst: Path, keep: int) -> List[Path]:
+    if keep < 0:
+        raise ValueError("--cull needs a number of 0 or more")
+    old = dst / ".old"
+    dirs = sorted(d for d in old.iterdir() if d.is_dir()) if old.is_dir() else []
+    doomed = dirs[: max(len(dirs) - keep, 0)]
+    for d in doomed:
+        shutil.rmtree(d)
+    return doomed
+
+
+def du(path: Path) -> str:
+    """Size of the current output (not .old/), e.g. '2.2 MB'."""
+    size = float(sum(f.stat().st_size for f in path.rglob("*")
+                     if f.is_file() and ".old" not in f.relative_to(path).parts))
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return "%.0f %s" % (size, unit) if unit == "B" else "%.1f %s" % (size, unit)
+        size /= 1024
+    return "%.1f GB" % size
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="cccp", description="Rebuild Claude Code transcripts as markdown in %s" % DST)
+    ap.add_argument("--cull", type=int, metavar="N", help="delete .old/* builds except the N newest (no rebuild)")
+    args = ap.parse_args(argv)
+    if args.cull is not None:
+        try:
+            gone = cull(DST, args.cull)
+        except ValueError as exc:
+            ap.error(str(exc))
+        for d in gone:
+            print("deleted %s" % d)
+        print("%d old build(s) deleted" % len(gone))
+        return 0
+    if not SRC.is_dir():
+        print("cccp: no transcripts at %s" % SRC, file=sys.stderr)
+        return 1
+    n_projects, n_files, old = build(src=SRC, dst=DST, home=HOME)
+    print("%s: %d projects, %d files, %s" % (DST, n_projects, n_files, du(DST)))
+    if old:
+        print("previous output moved to %s" % old)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
